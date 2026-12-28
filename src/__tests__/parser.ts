@@ -5,10 +5,10 @@ import * as ts from 'typescript';
 import * as parser from '../parser';
 import { getDefaultExportForFile, PropFilter } from '../parser';
 import {
-  isNative,
   parse,
   withCustomConfig,
-  withDefaultConfig
+  withDefaultConfig,
+  withImplementation
 } from './implementation';
 import { check, checkComponent, fixturePath } from './testUtils';
 
@@ -1837,10 +1837,12 @@ describe('parser', () => {
         return ts.createProgram([fixturePath('Column')], options);
       };
 
-      // A program provider always supplies a classic `ts.Program`.
-      const result = parser
-        .withDefaultConfig({ typescript: 'classic' })
-        .parseWithProgramProvider([fixturePath('Column')], programProvider);
+      // A program provider always supplies a `ts.Program` from TypeScript 6.
+      const result = withImplementation('classic', () =>
+        parser
+          .withDefaultConfig()
+          .parseWithProgramProvider([fixturePath('Column')], programProvider)
+      );
 
       checkComponent(
         result,

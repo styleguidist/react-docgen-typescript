@@ -1,14 +1,7 @@
 // Only used for types: the import is elided from the emitted JavaScript.
 import * as ts from 'typescript';
 
-/**
- * Which TypeScript implementation the parser runs against.
- *
- * - `classic`: the JavaScript implementation from the `typescript` package (6.x).
- * - `native`: the TypeScript 7.1+ native (Go) implementation, loaded from the
- *   `@typescript/native` alias or from `typescript` when it resolves to 7.1+.
- */
-export type TypeScriptImplementation = 'classic' | 'native';
+import { TypeScriptKind } from './load';
 
 /*
  * The parser is written against the object model of the TypeScript 7 API
@@ -129,7 +122,7 @@ export type TsApi = Pick<
 
 /** Everything the parser needs from a TypeScript program. */
 export interface ParserHost {
-  readonly kind: TypeScriptImplementation;
+  readonly kind: TypeScriptKind;
   readonly ts: TsApi;
   readonly checker: TsChecker;
   getSourceFile(fileName: string): ts.SourceFile | undefined;

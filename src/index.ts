@@ -11,7 +11,6 @@ import {
   TsSignature,
   TsSymbol,
   TsType,
-  TypeScriptImplementation,
   withCompilerOptions,
   withCustomConfig,
   withDefaultConfig
@@ -32,6 +31,5 @@ export {
   PropItemType,
   TsSignature,
   TsSymbol,
-  TsType,
-  TypeScriptImplementation
+  TsType
 };

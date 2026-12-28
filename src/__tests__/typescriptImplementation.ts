@@ -3,7 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as parser from '../parser';
 import { ComponentDoc } from '../parser';
-import { isNative } from './implementation';
+import { setPackageCandidates, loadTypeScript } from '../typescript/load';
+import { Implementation, isNative, withImplementation } from './implementation';
 import { fixturePath } from './testUtils';
 
 const dataDirectory = path.join(__dirname, '../../src/__tests__/data');
@@ -61,40 +62,56 @@ function withoutTypeScriptLibProps(docs: ComponentDoc[]): ComponentDoc[] {
 }
 
 function parseWith(
-  implementation: parser.TypeScriptImplementation,
+  implementation: Implementation,
   file: string,
   parserOpts: parser.ParserOptions = {}
 ): ComponentDoc[] {
-  return withoutTypeScriptLibProps(
-    parser.parse(file, { ...parserOpts, typescript: implementation })
+  return withImplementation(implementation, () =>
+    withoutTypeScriptLibProps(parser.parse(file, parserOpts))
   );
 }
 
-// These tests exercise both implementations explicitly, so they only need to run once.
-(isNative ? describe.skip : describe)('typescript option', () => {
-  it('rejects unknown implementations', () => {
+// These tests switch between implementations themselves, so they only need to run once.
+(isNative ? describe.skip : describe)('typescript detection', () => {
+  afterEach(() => setPackageCandidates(['typescript']));
+
+  it('prefers `@typescript/native` over `typescript`', () => {
+    setPackageCandidates(['@typescript/native', 'typescript']);
+    const loaded = loadTypeScript();
+    assert.equal(loaded.kind, 'native');
+    assert.equal(loaded.packageName, '@typescript/native');
+  });
+
+  it('falls back to `typescript` when `@typescript/native` is not installed', () => {
+    setPackageCandidates(['@typescript/not-installed', 'typescript']);
+    const loaded = loadTypeScript();
+    assert.equal(loaded.kind, 'classic');
+    assert.equal(loaded.packageName, 'typescript');
+  });
+
+  it('reports when no supported TypeScript is installed', () => {
+    setPackageCandidates(['@typescript/not-installed']);
     assert.throws(
-      () =>
-        parser.parse(fixturePath('Column'), {
-          typescript: 'wasm' as parser.TypeScriptImplementation
-        }),
-      /unknown `typescript` option "wasm"/
+      () => parser.parse(fixturePath('Column')),
+      /no supported TypeScript found.*"@typescript\/not-installed" is not installed/
     );
   });
 
-  it('does not accept a program provider with the native implementation', () => {
+  it('does not accept a program provider with TypeScript 7', () => {
     assert.throws(
       () =>
-        parser
-          .withDefaultConfig({ typescript: 'native' })
-          .parseWithProgramProvider(fixturePath('Column'), () => {
-            throw new Error('should not be called');
-          }),
-      /not supported with the `typescript: "native"` parser option/
+        withImplementation('native', () =>
+          parser
+            .withDefaultConfig()
+            .parseWithProgramProvider(fixturePath('Column'), () => {
+              throw new Error('should not be called');
+            })
+        ),
+      /not supported with TypeScript 7/
     );
   });
 
-  it('does not load the classic `typescript` package with the native implementation', () => {
+  it('does not load the `typescript` package when TypeScript 7 is loaded from the alias', () => {
     const Module = require('module');
     const originalLoad = Module._load;
     const libDirectory = path.join(__dirname, '..');
@@ -106,15 +123,13 @@ function parseWith(
 
     Module._load = function(request: string, ...rest: unknown[]) {
       if (request === 'typescript') {
-        throw new Error('the classic typescript package was loaded');
+        throw new Error('the typescript package was loaded');
       }
       return originalLoad.call(this, request, ...rest);
     };
     try {
       const freshParser: typeof parser = require('../parser');
-      const [doc] = freshParser.parse(fixturePath('Column'), {
-        typescript: 'native'
-      });
+      const [doc] = freshParser.parse(fixturePath('Column'));
       assert.equal(doc.displayName, 'Column');
     } finally {
       Module._load = originalLoad;
@@ -135,15 +150,15 @@ function parseWith(
     assert.equal(native.filePath, relative);
   });
 
-  it('reads a custom tsconfig with the native implementation', () => {
+  it('reads a custom tsconfig with TypeScript 7', () => {
     const tsconfigPath = path.join(dataDirectory, 'tsconfig.json');
-    const [doc] = parser
-      .withCustomConfig(tsconfigPath, { typescript: 'native' })
-      .parse(fixturePath('Column'));
+    const [doc] = withImplementation('native', () =>
+      parser.withCustomConfig(tsconfigPath, {}).parse(fixturePath('Column'))
+    );
     assert.equal(doc.displayName, 'Column');
   });
 
-  describe('produces the same documentation with both implementations', () => {
+  describe('produces the same documentation with TypeScript 6 and 7', () => {
     const parserOptionSets: parser.ParserOptions[] = [
       {},
       {

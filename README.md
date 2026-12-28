@@ -190,36 +190,23 @@ componentNameResolver: (exp, source) =>
 
 > The parser exports `getDefaultExportForFile` helper through its public API.
 
-### `typescript`: `'classic' | 'native'` (default: `'classic'`)
+## TypeScript versions
 
-Selects the TypeScript implementation used to analyze your components:
+The parser uses whichever TypeScript it finds, in this order:
 
-- `'classic'` uses the `typescript` package (6.x).
-- `'native'` (opt-in, experimental) uses TypeScript 7.1+, the native (Go) implementation.
-  See [TypeScript 7 (native)](#typescript-7-native).
-
-```javascript
-const docgen = require('react-docgen-typescript');
-
-const docs = docgen.parse('./path/to/component', { typescript: 'native' });
-```
-
-## TypeScript 7 (native)
-
-TypeScript 7 replaces the JavaScript compiler API with a new API for the native (Go) compiler.
-Support is opt-in through the `typescript: 'native'` option, so you can try it next to the
-classic implementation.
-
-With `typescript: 'native'`, the parser loads TypeScript 7.1+ from:
-
-1. `@typescript/native` if installed. This is an npm alias, the same approach the
-   typescript-eslint project uses, so it can be installed next to your current `typescript`:
+1. `@typescript/native`, if installed. This is an npm alias for TypeScript 7.1.2 or newer, the same
+   approach the typescript-eslint project uses, so it can be installed next to your current
+   `typescript`:
 
    ```bash
-   npm install --save-dev @typescript/native@npm:typescript@7.1.1-rc
+   npm install --save-dev @typescript/native@npm:typescript@^7.1.2
    ```
 
-2. otherwise `typescript`, if it is version 7.1 or newer.
+2. otherwise `typescript`, which can be version 6.x or 7.1.2+.
+
+TypeScript 7 is the native (Go) implementation. It requires Node.js 20.19+ / 22.12+.
+`parseWithProgramProvider` takes a `ts.Program` from TypeScript 6, so it is not supported when
+TypeScript 7 is the one that is used.
 
 ## Example
 

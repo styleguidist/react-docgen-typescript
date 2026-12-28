@@ -25,7 +25,7 @@
   },
   "license": "MIT",
   "peerDependencies": {
-    "typescript": "^6.0.3 || >=7.1.1-0"
+    "typescript": "^6.0.3 || >=7.1.2"
   },
   "peerDependenciesMeta": {
     "@typescript/native": {
@@ -40,7 +40,7 @@
     "@types/prop-types": "^15.5.4",
     "@types/react": "^16.9.34",
     "@types/source-map-support": "^0.4.1",
-    "@typescript/native": "npm:typescript@^7.1.1-rc",
+    "@typescript/native": "npm:typescript@^7.1.2",
     "chai": "^4.1.2",
     "eslint": "^7.32.0",
     "husky": "^0.14.3",

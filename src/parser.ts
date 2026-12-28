@@ -11,10 +11,10 @@ import {
   TsJsDocTag,
   TsSignature,
   TsSymbol,
-  TsType,
-  TypeScriptImplementation
+  TsType
 } from './typescript/api';
 import { getClassicHost, getClassicTypeScript } from './typescript/classic';
+import { loadTypeScript } from './typescript/load';
 import { NativeSession, toNativeCompilerOptions } from './typescript/native';
 import { sortByUnionOrder } from './typescript/normalizeTypeString';
 import {
@@ -23,7 +23,7 @@ import {
   SyntheticAwareChecker
 } from './typescript/syntheticProperties';
 
-export { TypeScriptImplementation, TsSymbol, TsType, TsSignature };
+export { TsSymbol, TsType, TsSignature };
 
 type InterfaceOrTypeAliasDeclaration =
   | ts.TypeAliasDeclaration
@@ -112,13 +112,6 @@ export interface ParserOptions {
   shouldIncludePropTagMap?: boolean;
   shouldIncludeExpression?: boolean;
   customComponentTypes?: string[];
-  /**
-   * Which TypeScript implementation to use.
-   * - `'classic'` (default): the `typescript` package (6.x).
-   * - `'native'`: TypeScript 7.1+, loaded from the `@typescript/native` alias or,
-   *   failing that, from `typescript` when it is 7.1+. Requires Node.js 20.19+ / 22.12+.
-   */
-  typescript?: TypeScriptImplementation;
 }
 
 export interface StaticPropFilter {
@@ -153,22 +146,8 @@ export const defaultOptions: ts.CompilerOptions = {
  */
 const libraryDefaultOptions = new WeakSet<ts.CompilerOptions>([defaultOptions]);
 
-function isTypeScriptImplementation(
-  value: unknown
-): value is TypeScriptImplementation {
-  return value === 'classic' || value === 'native';
-}
-
-function getImplementation(
-  parserOpts: ParserOptions
-): TypeScriptImplementation {
-  const implementation = parserOpts.typescript || 'classic';
-  if (!isTypeScriptImplementation(implementation)) {
-    throw new Error(
-      `react-docgen-typescript: unknown \`typescript\` option "${implementation}", expected "classic" or "native".`
-    );
-  }
-  return implementation;
+function isNativeTypeScript(): boolean {
+  return loadTypeScript().kind === 'native';
 }
 
 function withDefaultTypes(options: ts.CompilerOptions): ts.CompilerOptions {
@@ -206,7 +185,7 @@ export function withCustomConfig(
   tsconfigPath: string,
   parserOpts: ParserOptions
 ): FileParser {
-  if (getImplementation(parserOpts || defaultParserOpts) === 'native') {
+  if (isNativeTypeScript()) {
     return withCompilerOptions(
       readNativeConfig(tsconfigPath) as ts.CompilerOptions,
       parserOpts
@@ -369,8 +348,8 @@ export class Parser {
   private componentsInfoCache: Map<string, ComponentDoc | null> = new Map();
 
   /**
-   * @param program a classic `ts.Program`. (A `ParserHost`, as created for the
-   * `typescript: 'native'` option, is accepted for internal use.)
+   * @param program a `ts.Program` from TypeScript 6. (A `ParserHost`, as created
+   * for TypeScript 7, is accepted for internal use.)
    */
   constructor(program: ts.Program | ParserHost, opts: ParserOptions) {
     this.host =
@@ -1761,11 +1740,11 @@ function parseWithProgramProvider(
     ? filePathOrPaths
     : [filePathOrPaths];
 
-  if (getImplementation(parserOpts) === 'native') {
+  if (isNativeTypeScript()) {
     if (programProvider) {
       throw new Error(
-        'react-docgen-typescript: `parseWithProgramProvider` expects a classic `ts.Program` ' +
-          'and is not supported with the `typescript: "native"` parser option.'
+        'react-docgen-typescript: `parseWithProgramProvider` expects a `ts.Program` from ' +
+          'TypeScript 6 and is not supported with TypeScript 7.'
       );
     }
 

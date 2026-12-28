@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as ts from 'typescript';
 
 import { ParserHost, TsApi, TsChecker } from './api';
-import { loadNativeTypeScript, NativeTypeScript } from './loadNative';
+import { loadNativeTypeScript, NativeTypeScript } from './load';
 
 /*
  * The parser is written against the TypeScript 7 object model, so the native API's own
