@@ -8,6 +8,10 @@ import {
   PropItem,
   PropItemType,
   Props,
+  TsSignature,
+  TsSymbol,
+  TsType,
+  TypeScriptImplementation,
   withCompilerOptions,
   withCustomConfig,
   withDefaultConfig
@@ -25,5 +29,9 @@ export {
   ParserOptions,
   Props,
   PropItem,
-  PropItemType
+  PropItemType,
+  TsSignature,
+  TsSymbol,
+  TsType,
+  TypeScriptImplementation
 };

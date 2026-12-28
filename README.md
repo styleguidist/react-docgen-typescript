@@ -127,10 +127,12 @@ Note: `children` without a doc comment will not be documented.
 ### `componentNameResolver`
 
 ```typescript
-(exp: ts.Symbol, source: ts.SourceFile) => string | undefined | null | false;
+(exp: TsSymbol, source: ts.SourceFile) => string | undefined | null | false;
 ```
 
 If a string is returned, then the component will use that name. Else it will fallback to the default logic of parser.
+
+`exp` follows the TypeScript 7 symbol model (`exp.name`, `exp.escapedName`, `exp.flags`, `exp.declarations`, ...), see [Symbols](#symbols).
 
 ### `shouldExtractLiteralValuesFromEnum`: boolean
 
@@ -183,10 +185,41 @@ Will return:
 
 ```typescript
 componentNameResolver: (exp, source) =>
-  exp.getName() === "StyledComponentClass" && getDefaultExportForFile(source);
+  exp.name === "StyledComponentClass" && getDefaultExportForFile(source);
 ```
 
 > The parser exports `getDefaultExportForFile` helper through its public API.
+
+### `typescript`: `'classic' | 'native'` (default: `'classic'`)
+
+Selects the TypeScript implementation used to analyze your components:
+
+- `'classic'` uses the `typescript` package (6.x).
+- `'native'` (opt-in, experimental) uses TypeScript 7.1+, the native (Go) implementation.
+  See [TypeScript 7 (native)](#typescript-7-native).
+
+```javascript
+const docgen = require('react-docgen-typescript');
+
+const docs = docgen.parse('./path/to/component', { typescript: 'native' });
+```
+
+## TypeScript 7 (native)
+
+TypeScript 7 replaces the JavaScript compiler API with a new API for the native (Go) compiler.
+Support is opt-in through the `typescript: 'native'` option, so you can try it next to the
+classic implementation.
+
+With `typescript: 'native'`, the parser loads TypeScript 7.1+ from:
+
+1. `@typescript/native` if installed. This is an npm alias, the same approach the
+   typescript-eslint project uses, so it can be installed next to your current `typescript`:
+
+   ```bash
+   npm install --save-dev @typescript/native@npm:typescript@7.1.1-rc
+   ```
+
+2. otherwise `typescript`, if it is version 7.1 or newer.
 
 ## Example
 

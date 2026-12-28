@@ -1,0 +1,166 @@
+import { assert } from 'chai';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as parser from '../parser';
+import { ComponentDoc } from '../parser';
+import { isNative } from './implementation';
+import { fixturePath } from './testUtils';
+
+const dataDirectory = path.join(__dirname, '../../src/__tests__/data');
+
+const typescriptLib = /node_modules\/(?:typescript|@typescript\/[^/]+)\/lib\//;
+
+function listFixtures(directory: string): string[] {
+  return fs.readdirSync(directory).reduce<string[]>((files, name) => {
+    const file = path.join(directory, name);
+    if (fs.statSync(file).isDirectory()) {
+      return [...files, ...listFixtures(file)];
+    }
+    return /\.tsx?$/.test(name) ? [...files, file] : files;
+  }, []);
+}
+
+/**
+ * Makes results comparable across implementations:
+ * - object keys are sorted (property order may differ, see README),
+ * - TypeScript's own lib files live in different packages.
+ */
+function canonicalize(value: any): any {
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+  if (value && typeof value === 'object') {
+    return Object.keys(value)
+      .sort()
+      .reduce((result: any, key) => {
+        result[key] = canonicalize(value[key]);
+        return result;
+      }, {});
+  }
+  if (typeof value === 'string') {
+    return value.replace(
+      new RegExp(typescriptLib.source, 'g'),
+      'node_modules/<typescript>/lib/'
+    );
+  }
+  return value;
+}
+
+/** Props declared in TypeScript's own lib files: their docs differ between TypeScript versions. */
+function withoutTypeScriptLibProps(docs: ComponentDoc[]): ComponentDoc[] {
+  return docs.map(doc => {
+    const props: ComponentDoc['props'] = {};
+    Object.keys(doc.props).forEach(name => {
+      const prop = doc.props[name];
+      if (!(prop.parent && typescriptLib.test(prop.parent.fileName))) {
+        props[name] = prop;
+      }
+    });
+    return { ...doc, props };
+  });
+}
+
+function parseWith(
+  implementation: parser.TypeScriptImplementation,
+  file: string,
+  parserOpts: parser.ParserOptions = {}
+): ComponentDoc[] {
+  return withoutTypeScriptLibProps(
+    parser.parse(file, { ...parserOpts, typescript: implementation })
+  );
+}
+
+// These tests exercise both implementations explicitly, so they only need to run once.
+(isNative ? describe.skip : describe)('typescript option', () => {
+  it('rejects unknown implementations', () => {
+    assert.throws(
+      () =>
+        parser.parse(fixturePath('Column'), {
+          typescript: 'wasm' as parser.TypeScriptImplementation
+        }),
+      /unknown `typescript` option "wasm"/
+    );
+  });
+
+  it('does not accept a program provider with the native implementation', () => {
+    assert.throws(
+      () =>
+        parser
+          .withDefaultConfig({ typescript: 'native' })
+          .parseWithProgramProvider(fixturePath('Column'), () => {
+            throw new Error('should not be called');
+          }),
+      /not supported with the `typescript: "native"` parser option/
+    );
+  });
+
+  it('does not load the classic `typescript` package with the native implementation', () => {
+    const Module = require('module');
+    const originalLoad = Module._load;
+    const libDirectory = path.join(__dirname, '..');
+    const isLibModule = (id: string) =>
+      id.startsWith(libDirectory) && !id.includes('__tests__');
+    const cachedModules = Object.keys(require.cache).filter(isLibModule);
+    const savedModules = cachedModules.map(id => require.cache[id]);
+    cachedModules.forEach(id => delete require.cache[id]);
+
+    Module._load = function(request: string, ...rest: unknown[]) {
+      if (request === 'typescript') {
+        throw new Error('the classic typescript package was loaded');
+      }
+      return originalLoad.call(this, request, ...rest);
+    };
+    try {
+      const freshParser: typeof parser = require('../parser');
+      const [doc] = freshParser.parse(fixturePath('Column'), {
+        typescript: 'native'
+      });
+      assert.equal(doc.displayName, 'Column');
+    } finally {
+      Module._load = originalLoad;
+      Object.keys(require.cache)
+        .filter(isLibModule)
+        .forEach(id => delete require.cache[id]);
+      cachedModules.forEach((id, index) => {
+        require.cache[id] = savedModules[index];
+      });
+    }
+  });
+
+  it('reports root files with the path they were given as', () => {
+    const relative = path.relative(process.cwd(), fixturePath('Column'));
+    const [classic] = parseWith('classic', relative);
+    const [native] = parseWith('native', relative);
+    assert.equal(classic.filePath, relative);
+    assert.equal(native.filePath, relative);
+  });
+
+  it('reads a custom tsconfig with the native implementation', () => {
+    const tsconfigPath = path.join(dataDirectory, 'tsconfig.json');
+    const [doc] = parser
+      .withCustomConfig(tsconfigPath, { typescript: 'native' })
+      .parse(fixturePath('Column'));
+    assert.equal(doc.displayName, 'Column');
+  });
+
+  describe('produces the same documentation with both implementations', () => {
+    const parserOptionSets: parser.ParserOptions[] = [
+      {},
+      {
+        shouldExtractLiteralValuesFromEnum: true,
+        shouldIncludePropTagMap: true,
+        savePropValueAsString: true
+      }
+    ];
+
+    listFixtures(dataDirectory).forEach(file => {
+      it(path.relative(dataDirectory, file), () => {
+        parserOptionSets.forEach(parserOpts => {
+          const classic = canonicalize(parseWith('classic', file, parserOpts));
+          const native = canonicalize(parseWith('native', file, parserOpts));
+          assert.deepEqual(native, classic, JSON.stringify(parserOpts));
+        });
+      });
+    });
+  });
+});

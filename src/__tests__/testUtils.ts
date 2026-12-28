@@ -1,12 +1,8 @@
 import { assert } from 'chai';
 import { isEqual } from 'lodash';
 import * as path from 'path';
-import {
-  ComponentDoc,
-  defaultParserOpts,
-  parse,
-  ParserOptions
-} from '../parser';
+import { ComponentDoc, defaultParserOpts, ParserOptions } from '../parser';
+import { parse } from './implementation';
 
 export interface ExpectedComponents {
   [key: string]: ExpectedComponent;

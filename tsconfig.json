@@ -1,12 +1,15 @@
 {
   "compilerOptions": {
-    "module": "commonjs",
-    "lib": ["es5", "es6"],
-    "target": "es5",
+    "module": "node16",
+    "moduleResolution": "node16",
+    "lib": ["es2022"],
+    "target": "es2019",
     "strict": true,
     "sourceMap": true,
+    "rootDir": "src",
     "outDir": "lib",
     "jsx": "react",
+    "types": ["node", "mocha"],
     "typeRoots": [
       "node_modules/@types"
     ]

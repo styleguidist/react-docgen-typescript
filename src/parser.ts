@@ -1,10 +1,29 @@
 import * as fs from 'fs';
 import * as path from 'path';
+// Only used for types: the import is elided from the emitted JavaScript.
 import * as ts from 'typescript';
 
 import { buildFilter } from './buildFilter';
-import { SymbolDisplayPart } from 'typescript';
 import { trimFileName } from './trimFileName';
+import {
+  ParserHost,
+  TsApi,
+  TsJsDocTag,
+  TsSignature,
+  TsSymbol,
+  TsType,
+  TypeScriptImplementation
+} from './typescript/api';
+import { getClassicHost, getClassicTypeScript } from './typescript/classic';
+import { NativeSession, toNativeCompilerOptions } from './typescript/native';
+import { sortByUnionOrder } from './typescript/normalizeTypeString';
+import {
+  getAllPossibleProperties,
+  getSymbolExports,
+  SyntheticAwareChecker
+} from './typescript/syntheticProperties';
+
+export { TypeScriptImplementation, TsSymbol, TsType, TsSignature };
 
 type InterfaceOrTypeAliasDeclaration =
   | ts.TypeAliasDeclaration
@@ -14,8 +33,8 @@ export interface StringIndexedObject<T> {
 }
 
 export interface ComponentDoc {
-  expression?: ts.Symbol;
-  rootExpression?: ts.Symbol;
+  expression?: TsSymbol;
+  rootExpression?: TsSymbol;
   displayName: string;
   filePath: string;
   description: string;
@@ -77,7 +96,7 @@ export interface ParentType {
 export type PropFilter = (props: PropItem, component: Component) => boolean;
 
 export type ComponentNameResolver = (
-  exp: ts.Symbol,
+  exp: TsSymbol,
   source: ts.SourceFile
 ) => string | undefined | null | false;
 
@@ -93,6 +112,13 @@ export interface ParserOptions {
   shouldIncludePropTagMap?: boolean;
   shouldIncludeExpression?: boolean;
   customComponentTypes?: string[];
+  /**
+   * Which TypeScript implementation to use.
+   * - `'classic'` (default): the `typescript` package (6.x).
+   * - `'native'`: TypeScript 7.1+, loaded from the `@typescript/native` alias or,
+   *   failing that, from `typescript` when it is 7.1+. Requires Node.js 20.19+ / 22.12+.
+   */
+  typescript?: TypeScriptImplementation;
 }
 
 export interface StaticPropFilter {
@@ -110,12 +136,47 @@ export interface FileParser {
   ): ComponentDoc[];
 }
 
+// Enum values are inlined (instead of using `ts.JsxEmit` etc.) so that loading this module
+// does not require the classic `typescript` package. They are identical across versions.
 export const defaultOptions: ts.CompilerOptions = {
-  jsx: ts.JsxEmit.React,
-  module: ts.ModuleKind.CommonJS,
-  target: ts.ScriptTarget.Latest,
-  esModuleInterop: true
+  jsx: 2 as ts.JsxEmit.React,
+  module: 1 as ts.ModuleKind.CommonJS,
+  target: 99 as ts.ScriptTarget.Latest,
+  esModuleInterop: true,
+  // TypeScript 6+ enables `strict` by default; keep the historical output stable.
+  strict: false
 };
+
+/**
+ * Option sets created by this library (rather than passed in by the user).
+ * They get version-specific adjustments when the program is created.
+ */
+const libraryDefaultOptions = new WeakSet<ts.CompilerOptions>([defaultOptions]);
+
+function isTypeScriptImplementation(
+  value: unknown
+): value is TypeScriptImplementation {
+  return value === 'classic' || value === 'native';
+}
+
+function getImplementation(
+  parserOpts: ParserOptions
+): TypeScriptImplementation {
+  const implementation = parserOpts.typescript || 'classic';
+  if (!isTypeScriptImplementation(implementation)) {
+    throw new Error(
+      `react-docgen-typescript: unknown \`typescript\` option "${implementation}", expected "classic" or "native".`
+    );
+  }
+  return implementation;
+}
+
+function withDefaultTypes(options: ts.CompilerOptions): ts.CompilerOptions {
+  if (libraryDefaultOptions.has(options) && options.types === undefined) {
+    return { ...options, types: ['*'] };
+  }
+  return options;
+}
 
 /**
  * Parses a file with default TS options
@@ -145,6 +206,14 @@ export function withCustomConfig(
   tsconfigPath: string,
   parserOpts: ParserOptions
 ): FileParser {
+  if (getImplementation(parserOpts || defaultParserOpts) === 'native') {
+    return withCompilerOptions(
+      readNativeConfig(tsconfigPath) as ts.CompilerOptions,
+      parserOpts
+    );
+  }
+
+  const ts = getClassicTypeScript();
   const basePath = path.dirname(tsconfigPath);
   const { config, error } = ts.readConfigFile(tsconfigPath, filename =>
     fs.readFileSync(filename, 'utf8')
@@ -174,6 +243,39 @@ export function withCustomConfig(
   return withCompilerOptions(options, parserOpts);
 }
 
+function formatNativeDiagnostic(diagnostic: any): string {
+  if (diagnostic instanceof Error) {
+    return diagnostic.message;
+  }
+  const message =
+    typeof diagnostic.messageText === 'string'
+      ? diagnostic.messageText
+      : diagnostic.messageText && diagnostic.messageText.messageText
+      ? diagnostic.messageText.messageText
+      : diagnostic.text || diagnostic.message;
+  return message
+    ? `TS${diagnostic.code}: ${message}`
+    : JSON.stringify(diagnostic);
+}
+
+function readNativeConfig(tsconfigPath: string) {
+  if (!fs.existsSync(tsconfigPath)) {
+    throw new Error(
+      `Cannot load custom tsconfig.json from provided path: ${tsconfigPath}, with error code: 5083, message: Cannot read file '${tsconfigPath}'.`
+    );
+  }
+  const session = new NativeSession(path.dirname(path.resolve(tsconfigPath)));
+  try {
+    const { options, errors } = session.parseConfigFile(tsconfigPath);
+    if (errors.length) {
+      throw new Error(formatNativeDiagnostic(errors[0]));
+    }
+    return options;
+  } finally {
+    session.dispose();
+  }
+}
+
 /**
  * Constructs a parser for a specified set of TS compiler options.
  */
@@ -200,9 +302,44 @@ export function withCompilerOptions(
   };
 }
 
-const isOptional = (prop: ts.Symbol) =>
+const isOptional = (t: TsApi, prop: TsSymbol) =>
   // tslint:disable-next-line:no-bitwise
-  (prop.getFlags() & ts.SymbolFlags.Optional) !== 0;
+  (prop.flags & t.SymbolFlags.Optional) !== 0;
+
+/** The declaration of a symbol: its value declaration, or else its first declaration. */
+function resolveDeclaration(symbol: TsSymbol): ts.Declaration | undefined {
+  const handle = symbol.valueDeclaration || symbol.declarations[0];
+  return handle && handle.resolve();
+}
+
+function resolveValueDeclaration(symbol: TsSymbol): ts.Declaration | undefined {
+  return symbol.valueDeclaration && symbol.valueDeclaration.resolve();
+}
+
+function resolveDeclarations(symbol: TsSymbol): ts.Declaration[] {
+  return symbol.declarations
+    .map(handle => handle.resolve())
+    .filter((declaration): declaration is ts.Declaration => !!declaration);
+}
+
+function getTypeSymbolOf(type: TsType): TsSymbol | undefined {
+  return type.getSymbol() || type.getAliasSymbol();
+}
+
+function sameSymbol(a: TsSymbol | undefined, b: TsSymbol | undefined) {
+  return !!a && !!b && a.id === b.id;
+}
+
+/**
+ * Whether a declaration is a property assignment on a function (`Component.Item = Item`),
+ * which TypeScript 7 reports as the whole assignment.
+ */
+function isExpandoAssignment(t: TsApi, node: ts.Node): boolean {
+  return (
+    node.kind === t.SyntaxKind.BinaryExpression &&
+    t.isPropertyAccessExpression((node as ts.BinaryExpression).left)
+  );
+}
 
 interface JSDoc {
   description: string;
@@ -217,7 +354,9 @@ const defaultJSDoc: JSDoc = {
 };
 
 export class Parser {
-  private readonly checker: ts.TypeChecker;
+  private readonly ts: TsApi;
+  private readonly host: ParserHost;
+  private readonly checker: SyntheticAwareChecker;
   private readonly propFilter: PropFilter;
   private readonly shouldRemoveUndefinedFromOptional: boolean;
   private readonly shouldExtractLiteralValuesFromEnum: boolean;
@@ -229,7 +368,16 @@ export class Parser {
   private propertiesOfPropsCache: Map<string, PropItem> = new Map();
   private componentsInfoCache: Map<string, ComponentDoc | null> = new Map();
 
-  constructor(program: ts.Program, opts: ParserOptions) {
+  /**
+   * @param program a classic `ts.Program`. (A `ParserHost`, as created for the
+   * `typescript: 'native'` option, is accepted for internal use.)
+   */
+  constructor(program: ts.Program | ParserHost, opts: ParserOptions) {
+    this.host =
+      typeof (program as ts.Program).getTypeChecker === 'function'
+        ? getClassicHost(program as ts.Program)
+        : (program as ParserHost);
+    this.ts = this.host.ts;
     const {
       savePropValueAsString,
       shouldExtractLiteralValuesFromEnum,
@@ -239,7 +387,7 @@ export class Parser {
       shouldIncludePropTagMap,
       shouldIncludeExpression
     } = opts;
-    this.checker = program.getTypeChecker();
+    this.checker = new SyntheticAwareChecker(this.ts, this.host.checker);
     this.propFilter = buildFilter(opts);
     this.shouldExtractLiteralValuesFromEnum = Boolean(
       shouldExtractLiteralValuesFromEnum
@@ -254,21 +402,24 @@ export class Parser {
     this.shouldIncludeExpression = Boolean(shouldIncludeExpression);
   }
 
-  public getTypeSymbol(exp: ts.Symbol) {
-    const declaration = exp.valueDeclaration || exp.declarations![0];
-    const type = this.checker.getTypeOfSymbolAtLocation(exp, declaration);
-    const typeSymbol = type.symbol || type.aliasSymbol;
-    return typeSymbol;
+  private typeToString(type: TsType): string {
+    return this.checker.typeToString(type);
   }
 
-  public isPlainObjectType(exp: ts.Symbol) {
+  public getTypeSymbol(exp: TsSymbol) {
+    const declaration = resolveDeclaration(exp);
+    const type = this.checker.getTypeOfSymbolAtLocation(exp, declaration);
+    return getTypeSymbolOf(type);
+  }
+
+  public isPlainObjectType(exp: TsSymbol) {
     let targetSymbol = exp;
-    if (exp.flags & ts.SymbolFlags.Alias) {
+    if (exp.flags & this.ts.SymbolFlags.Alias) {
       targetSymbol = this.checker.getAliasedSymbol(exp);
     }
-    const declaration = targetSymbol.valueDeclaration;
+    const declaration = resolveValueDeclaration(targetSymbol);
 
-    if (!declaration || ts.isClassDeclaration(declaration)) {
+    if (!declaration || this.ts.isClassDeclaration(declaration)) {
       return false;
     }
 
@@ -277,13 +428,12 @@ export class Parser {
       declaration
     );
     // Confirm it's an object type
-    if (!(type.flags & ts.TypeFlags.Object)) {
+    if (!(type.flags & this.ts.TypeFlags.Object)) {
       return false;
     }
-    const objectType = type as ts.ObjectType;
     const isPlain = !!(
-      objectType.objectFlags &
-      (ts.ObjectFlags.Anonymous | ts.ObjectFlags.ObjectLiteral)
+      (type.objectFlags || 0) &
+      (this.ts.ObjectFlags.Anonymous | this.ts.ObjectFlags.ObjectLiteral)
     );
     return isPlain;
   }
@@ -293,53 +443,56 @@ export class Parser {
    * Some symbol's like `default` exports are aliased, so we need to get the real symbol.
    * @param exp symbol
    */
-  public getComponentExports(exp: ts.Symbol) {
+  public getComponentExports(exp: TsSymbol) {
     let targetSymbol = exp;
 
-    if (targetSymbol.exports) {
-      return { symbol: targetSymbol, exports: targetSymbol.exports! };
+    let exports = getSymbolExports(this.ts, this.checker, targetSymbol);
+    if (exports.size) {
+      return { symbol: targetSymbol, exports };
     }
 
-    if (exp.flags & ts.SymbolFlags.Alias) {
+    if (exp.flags & this.ts.SymbolFlags.Alias) {
       targetSymbol = this.checker.getAliasedSymbol(exp);
     }
-    if (targetSymbol.exports) {
-      return { symbol: targetSymbol, exports: targetSymbol.exports };
+    exports = getSymbolExports(this.ts, this.checker, targetSymbol);
+    if (exports.size) {
+      return { symbol: targetSymbol, exports };
     }
   }
 
-  private getComponentFromExpression(exp: ts.Symbol) {
-    let declaration = exp.valueDeclaration || exp.declarations![0];
+  private getComponentFromExpression(exp: TsSymbol) {
+    let declaration = resolveDeclaration(exp);
     // Lookup component if it's a property assignment
-    if (declaration && ts.isPropertyAssignment(declaration)) {
-      if (ts.isIdentifier(declaration.initializer)) {
+    if (declaration && this.ts.isPropertyAssignment(declaration)) {
+      if (this.ts.isIdentifier(declaration.initializer)) {
         const newSymbol = this.checker.getSymbolAtLocation(
           declaration.initializer
         );
         if (newSymbol) {
           exp = newSymbol;
-          declaration = exp.valueDeclaration || exp.declarations![0];
+          declaration = resolveDeclaration(exp);
         }
       }
     }
 
     const type = this.checker.getTypeOfSymbolAtLocation(exp, declaration);
-    const typeSymbol = type.symbol || type.aliasSymbol;
+    const typeSymbol = getTypeSymbolOf(type);
 
     if (!typeSymbol) {
       return exp;
     }
 
-    const symbolName = typeSymbol.getName();
+    const symbolName = typeSymbol.name;
+    const valueDeclaration = resolveValueDeclaration(exp);
     if (
       (symbolName === 'MemoExoticComponent' ||
         symbolName === 'ForwardRefExoticComponent') &&
-      exp.valueDeclaration &&
-      ts.isExportAssignment(exp.valueDeclaration) &&
-      ts.isCallExpression(exp.valueDeclaration.expression)
+      valueDeclaration &&
+      this.ts.isExportAssignment(valueDeclaration) &&
+      this.ts.isCallExpression(valueDeclaration.expression)
     ) {
       const component = this.checker.getSymbolAtLocation(
-        exp.valueDeclaration.expression.arguments[0]
+        valueDeclaration.expression.arguments[0]
       );
 
       if (component) {
@@ -351,23 +504,23 @@ export class Parser {
   }
 
   public getComponentInfo(
-    exp: ts.Symbol,
+    exp: TsSymbol,
     source: ts.SourceFile,
     componentNameResolver: ComponentNameResolver = () => undefined,
     customComponentTypes: ParserOptions['customComponentTypes'] = []
   ): ComponentDoc | null {
-    if (!!exp.declarations && exp.declarations.length === 0) {
+    if (exp.declarations.length === 0) {
       return null;
     }
 
     let rootExp = this.getComponentFromExpression(exp);
-    const declaration = rootExp.valueDeclaration || rootExp.declarations![0];
+    const declaration = resolveDeclaration(rootExp);
     const type = this.checker.getTypeOfSymbolAtLocation(rootExp, declaration);
 
     let commentSource = rootExp;
-    const typeSymbol = type.symbol || type.aliasSymbol;
-    const originalName = rootExp.getName();
-    const filePath = source.fileName;
+    const typeSymbol = getTypeSymbolOf(type);
+    const originalName = rootExp.name;
+    const filePath = this.host.getFileName(source);
     const cacheKey = `${filePath}_${originalName}`;
 
     if (this.componentsInfoCache.has(cacheKey)) {
@@ -375,14 +528,14 @@ export class Parser {
     }
 
     if (!rootExp.valueDeclaration) {
-      if (!typeSymbol && (rootExp.flags & ts.SymbolFlags.Alias) !== 0) {
+      if (!typeSymbol && (rootExp.flags & this.ts.SymbolFlags.Alias) !== 0) {
         commentSource = this.checker.getAliasedSymbol(commentSource);
       } else if (!typeSymbol) {
         this.componentsInfoCache.set(cacheKey, null);
         return null;
       } else {
         rootExp = typeSymbol;
-        const expName = rootExp.getName();
+        const expName = rootExp.name;
 
         const defaultComponentTypes = [
           '__function',
@@ -408,18 +561,20 @@ export class Parser {
         }
       }
     } else if (
-      type.symbol &&
-      (ts.isPropertyAccessExpression(declaration) ||
-        ts.isPropertyDeclaration(declaration))
+      type.getSymbol() &&
+      declaration &&
+      (isExpandoAssignment(this.ts, declaration) ||
+        this.ts.isPropertyAccessExpression(declaration) ||
+        this.ts.isPropertyDeclaration(declaration))
     ) {
-      commentSource = type.symbol;
+      commentSource = type.getSymbol()!;
     }
 
     // Skip over PropTypes that are exported
     if (
       typeSymbol &&
-      (typeSymbol.getEscapedName() === 'Requireable' ||
-        typeSymbol.getEscapedName() === 'Validator')
+      (typeSymbol.escapedName === 'Requireable' ||
+        typeSymbol.escapedName === 'Validator')
     ) {
       this.componentsInfoCache.set(cacheKey, null);
       return null;
@@ -435,18 +590,19 @@ export class Parser {
     const displayName =
       resolvedComponentName ||
       tags.visibleName ||
-      computeComponentName(nameSource, source, customComponentTypes);
+      computeComponentName(this.host, nameSource, source, customComponentTypes);
     const methods = this.getMethodsInfo(type);
 
     let result: ComponentDoc | null = null;
     if (propsType) {
-      if (!commentSource.valueDeclaration) {
+      const commentSourceDeclaration = resolveValueDeclaration(commentSource);
+      if (!commentSourceDeclaration) {
         this.componentsInfoCache.set(cacheKey, null);
         return null;
       }
       const defaultProps = this.extractDefaultPropsFromComponent(
         commentSource,
-        commentSource.valueDeclaration.getSourceFile()
+        commentSourceDeclaration.getSourceFile()
       );
       const props = this.getPropsInfo(propsType, defaultProps);
 
@@ -486,8 +642,8 @@ export class Parser {
   }
 
   public extractPropsFromTypeIfStatelessComponent(
-    type: ts.Type
-  ): ts.Symbol | null {
+    type: TsType
+  ): TsSymbol | null {
     const callSignatures = type.getCallSignatures();
 
     if (callSignatures.length) {
@@ -512,8 +668,8 @@ export class Parser {
   }
 
   public extractPropsFromTypeIfStatefulComponent(
-    type: ts.Type
-  ): ts.Symbol | null {
+    type: TsType
+  ): TsSymbol | null {
     const constructSignatures = type.getConstructSignatures();
 
     if (constructSignatures.length) {
@@ -533,8 +689,8 @@ export class Parser {
     return null;
   }
 
-  public extractMembersFromType(type: ts.Type): ts.Symbol[] {
-    const methodSymbols: ts.Symbol[] = [];
+  public extractMembersFromType(type: TsType): TsSymbol[] {
+    const methodSymbols: TsSymbol[] = [];
 
     /**
      * Need to loop over properties first so we capture any
@@ -547,8 +703,9 @@ export class Parser {
       }
     });
 
-    if (type.symbol && type.symbol.members) {
-      type.symbol.members.forEach(member => {
+    const typeSymbol = type.getSymbol();
+    if (typeSymbol) {
+      typeSymbol.getMembers().forEach(member => {
         methodSymbols.push(member);
       });
     }
@@ -556,7 +713,7 @@ export class Parser {
     return methodSymbols;
   }
 
-  public getMethodsInfo(type: ts.Type): Method[] {
+  public getMethodsInfo(type: TsType): Method[] {
     const members = this.extractMembersFromType(type);
     const methods: Method[] = [];
     members.forEach(member => {
@@ -564,19 +721,13 @@ export class Parser {
         return;
       }
 
-      const name = member.getName();
+      const name = member.name;
       const docblock = this.getFullJsDocComment(member).fullComment;
       const callSignature = this.getCallSignature(member);
       const params = this.getParameterInfo(callSignature);
-      const description = ts.displayPartsToString(
-        member.getDocumentationComment(this.checker)
-      );
-      const returnType = this.checker.typeToString(
-        callSignature.getReturnType()
-      );
-      const returnDescription = ts.displayPartsToString(
-        this.getReturnDescription(member)
-      );
+      const description = member.getDocumentationComment(this.host.checker);
+      const returnType = this.typeToString(callSignature.getReturnType());
+      const returnDescription = this.getReturnDescription(member) || '';
       const modifiers = this.getModifiers(member);
 
       methods.push({
@@ -597,14 +748,15 @@ export class Parser {
     return methods;
   }
 
-  public getModifiers(member: ts.Symbol) {
+  public getModifiers(member: TsSymbol) {
     const modifiers: string[] = [];
-    if (!member.valueDeclaration) {
+    const valueDeclaration = resolveValueDeclaration(member);
+    if (!valueDeclaration) {
       return modifiers;
     }
 
-    const flags = ts.getCombinedModifierFlags(member.valueDeclaration);
-    const isStatic = (flags & ts.ModifierFlags.Static) !== 0; // tslint:disable-line no-bitwise
+    const flags = this.ts.getCombinedModifierFlags(valueDeclaration);
+    const isStatic = (flags & this.ts.ModifierFlags.Static) !== 0; // tslint:disable-line no-bitwise
 
     if (isStatic) {
       modifiers.push('static');
@@ -613,11 +765,11 @@ export class Parser {
     return modifiers;
   }
 
-  public getParameterInfo(callSignature: ts.Signature): MethodParameter[] {
-    return callSignature.parameters.map(param => {
+  public getParameterInfo(callSignature: TsSignature): MethodParameter[] {
+    return callSignature.getParameters().map(param => {
       const paramType = this.checker.getTypeOfSymbolAtLocation(
         param,
-        param.valueDeclaration!
+        resolveValueDeclaration(param)
       );
       const paramDeclaration = this.checker.symbolToParameterDeclaration(
         param,
@@ -629,56 +781,52 @@ export class Parser {
       );
 
       return {
-        description:
-          ts.displayPartsToString(
-            param.getDocumentationComment(this.checker)
-          ) || null,
-        name: param.getName() + (isOptionalParam ? '?' : ''),
-        type: { name: this.checker.typeToString(paramType) }
+        description: param.getDocumentationComment(this.host.checker) || null,
+        name: param.name + (isOptionalParam ? '?' : ''),
+        type: { name: this.typeToString(paramType) }
       };
     });
   }
 
-  public getCallSignature(symbol: ts.Symbol) {
+  public getCallSignature(symbol: TsSymbol) {
     const symbolType = this.checker.getTypeOfSymbolAtLocation(
       symbol,
-      symbol.valueDeclaration!
+      resolveValueDeclaration(symbol)
     );
 
     return symbolType.getCallSignatures()[0];
   }
 
-  public isTaggedPublic(symbol: ts.Symbol) {
-    const jsDocTags = symbol.getJsDocTags();
+  public isTaggedPublic(symbol: TsSymbol) {
+    const jsDocTags = symbol.getJsDocTags(this.host.checker);
     return Boolean(jsDocTags.find(tag => tag.name === 'public'));
   }
 
-  public getReturnDescription(
-    symbol: ts.Symbol
-  ): SymbolDisplayPart[] | undefined {
-    const tags = symbol.getJsDocTags();
+  public getReturnDescription(symbol: TsSymbol): string | undefined {
+    const tags = symbol.getJsDocTags(this.host.checker);
     const returnTag = tags.find(tag => tag.name === 'returns');
-    if (!returnTag || !Array.isArray(returnTag.text)) {
+    if (!returnTag || !returnTag.text) {
       return;
     }
 
     return returnTag.text;
   }
 
-  private getValuesFromUnionType(type: ts.Type): string | number {
-    if (type.isStringLiteral()) return `"${type.value}"`;
-    if (type.isNumberLiteral()) return `${type.value}`;
-    return this.checker.typeToString(type);
+  private getValuesFromUnionType(type: TsType): string | number {
+    if (type.isStringLiteralType()) return `"${type.value}"`;
+    if (type.isNumberLiteralType()) return `${type.value}`;
+    return this.typeToString(type);
   }
 
   private getInfoFromUnionType(
-    type: ts.Type
+    type: TsType
   ): {
     value: string | number;
   } & Partial<JSDoc> {
     let commentInfo = {};
-    if (type.getSymbol()) {
-      commentInfo = { ...this.getFullJsDocComment(type.getSymbol()!) };
+    const typeSymbol = type.getSymbol();
+    if (typeSymbol) {
+      commentInfo = { ...this.getFullJsDocComment(typeSymbol) };
     }
     return {
       value: this.getValuesFromUnionType(type),
@@ -686,32 +834,39 @@ export class Parser {
     };
   }
 
-  public getDocgenType(propType: ts.Type, isRequired: boolean): PropItemType {
+  public getDocgenType(propType: TsType, isRequired: boolean): PropItemType {
     // When we are going to process the type, we check if this type has a constraint (is a generic type with constraint)
-    if (propType.getConstraint()) {
+    const constraint = this.checker.getBaseConstraintOfType(propType);
+    if (constraint) {
       // If so, we assing the property the type that is the constraint
-      propType = propType.getConstraint()!;
+      propType = constraint;
     }
 
-    let propTypeString = this.checker.typeToString(propType);
+    let propTypeString = this.typeToString(propType);
     if (this.shouldRemoveUndefinedFromOptional && !isRequired) {
       propTypeString = propTypeString.replace(' | undefined', '');
     }
 
-    if (propType.isUnion()) {
+    if (propType.isUnionType()) {
       if (
         this.shouldExtractValuesFromUnion ||
         (this.shouldExtractLiteralValuesFromEnum &&
-          propType.types.every(
-            type =>
-              type.getFlags() &
-              (ts.TypeFlags.StringLiteral |
-                ts.TypeFlags.NumberLiteral |
-                ts.TypeFlags.EnumLiteral |
-                ts.TypeFlags.Undefined)
-          ))
+          propType
+            .getTypes()
+            .every(
+              type =>
+                type.flags &
+                (this.ts.TypeFlags.StringLiteral |
+                  this.ts.TypeFlags.NumberLiteral |
+                  this.ts.TypeFlags.EnumLiteral |
+                  this.ts.TypeFlags.Undefined)
+            ))
       ) {
-        let value = propType.types.map(type => this.getInfoFromUnionType(type));
+        // Order members by their printed type (e.g. `Enum.Member`, `"literal"`),
+        // matching the order TypeScript 7 uses when printing the union.
+        let value = sortByUnionOrder(propType.getTypes(), type =>
+          this.checker.typeToString(type)
+        ).map(type => this.getInfoFromUnionType(type));
 
         if (this.shouldRemoveUndefinedFromOptional && !isRequired) {
           value = value.filter(option => option.value != 'undefined');
@@ -739,36 +894,47 @@ export class Parser {
   }
 
   public getPropsInfo(
-    propsObj: ts.Symbol,
+    propsObj: TsSymbol,
     defaultProps: StringIndexedObject<string> = {}
   ): Props {
-    if (!propsObj.valueDeclaration) {
+    const propsDeclaration = resolveValueDeclaration(propsObj);
+    if (!propsDeclaration) {
       return {};
     }
 
     const propsType = this.checker.getTypeOfSymbolAtLocation(
       propsObj,
-      propsObj.valueDeclaration
+      propsDeclaration
     );
     const baseProps = propsType.getApparentProperties();
     let propertiesOfProps = baseProps;
 
-    if (propsType.isUnionOrIntersection()) {
+    if (propsType.isUnionType() || propsType.isIntersectionType()) {
       propertiesOfProps = [
         // Resolve extra properties in the union/intersection
-        ...(propertiesOfProps = (this
-          .checker as any).getAllPossiblePropertiesOfTypes(propsType.types)),
+        ...(propertiesOfProps = getAllPossibleProperties(
+          this.ts,
+          propsType.getTypes(),
+          propsType
+        )),
         // But props we already have override those as they are already correct.
         ...baseProps
       ];
 
       if (!propertiesOfProps.length) {
-        const subTypes = (this.checker as any).getAllPossiblePropertiesOfTypes(
-          propsType.types.reduce<ts.Symbol[]>(
-            // @ts-ignore
-            (all, t) => [...all, ...(t.types || [])],
-            []
-          )
+        const subTypes = getAllPossibleProperties(
+          this.ts,
+          propsType
+            .getTypes()
+            .reduce<TsType[]>(
+              (all, t) => [
+                ...all,
+                ...(t.isUnionType() || t.isIntersectionType()
+                  ? t.getTypes()
+                  : [])
+              ],
+              []
+            )
         );
 
         propertiesOfProps = [...subTypes, ...baseProps];
@@ -778,8 +944,8 @@ export class Parser {
     const result: Props = {};
 
     propertiesOfProps.forEach(prop => {
-      const propName = prop.getName();
-      const parent = getParentType(prop);
+      const propName = prop.name;
+      const parent = getParentType(this.host, prop);
       const cacheKey = `${parent?.fileName}_${propName}`;
       if (this.propertiesOfPropsCache.has(cacheKey)) {
         result[propName] = this.propertiesOfPropsCache.get(
@@ -789,7 +955,7 @@ export class Parser {
         // Find type of prop by looking in context of the props object itself.
         const propType = this.checker.getTypeOfSymbolAtLocation(
           prop,
-          propsObj.valueDeclaration!
+          propsDeclaration
         );
 
         const jsDocComment = this.findDocComment(prop);
@@ -803,17 +969,17 @@ export class Parser {
           defaultValue = { value: jsDocComment.tags.default };
         }
 
-        const parents = getDeclarations(prop);
-        const declarations = prop.declarations || [];
-        const baseProp = baseProps.find(p => p.getName() === propName);
+        const parents = getDeclarations(this.host, prop);
+        const declarations = resolveDeclarations(prop);
+        const baseProp = baseProps.find(p => p.name === propName);
 
         const required =
-          !isOptional(prop) &&
+          !isOptional(this.ts, prop) &&
           !hasCodeBasedDefault &&
           // If in a intersection or union check original declaration for "?"
           // @ts-ignore
           declarations.every(d => !d.questionToken) &&
-          (!baseProp || !isOptional(baseProp));
+          (!baseProp || !isOptional(this.ts, baseProp));
 
         const type = jsDocComment.tags.type
           ? {
@@ -851,7 +1017,7 @@ export class Parser {
     return result;
   }
 
-  public findDocComment(symbol: ts.Symbol): JSDoc {
+  public findDocComment(symbol: TsSymbol): JSDoc {
     const comment = this.getFullJsDocComment(symbol);
     if (comment.fullComment || comment.tags.default) {
       return comment;
@@ -859,7 +1025,7 @@ export class Parser {
 
     const rootSymbols = this.checker.getRootSymbols(symbol);
     const commentsOnRootSymbols = rootSymbols
-      .filter(x => x !== symbol)
+      .filter(x => !sameSymbol(x, symbol))
       .map(x => this.getFullJsDocComment(x))
       .filter(x => !!x.fullComment || !!comment.tags.default);
 
@@ -875,27 +1041,25 @@ export class Parser {
    * though TypeScript has broken down the JsDoc comment into plain
    * text and JsDoc tags.
    */
-  public getFullJsDocComment(symbol: ts.Symbol): JSDoc {
+  public getFullJsDocComment(symbol: TsSymbol): JSDoc {
     // in some cases this can be undefined (Pick<Type, 'prop1'|'prop2'>)
     if (symbol.getDocumentationComment === undefined) {
       return defaultJSDoc;
     }
 
-    let mainComment = ts.displayPartsToString(
-      symbol.getDocumentationComment(this.checker)
-    );
+    let mainComment = symbol.getDocumentationComment(this.host.checker);
 
     if (mainComment) {
       mainComment = mainComment.replace(/\r\n/g, '\n');
     }
 
-    const tags = symbol.getJsDocTags() || [];
+    const tags = symbol.getJsDocTags(this.host.checker) || [];
 
     const tagComments: string[] = [];
     const tagMap: StringIndexedObject<string> = {};
 
     tags.forEach(tag => {
-      const trimmedText = ts.displayPartsToString(tag.text).trim();
+      const trimmedText = (tag.text || '').trim();
       const currentValue = tagMap[tag.name];
       tagMap[tag.name] = currentValue
         ? currentValue + '\n' + trimmedText
@@ -914,26 +1078,26 @@ export class Parser {
   }
 
   getFunctionStatement(statement: ts.Statement) {
-    if (ts.isFunctionDeclaration(statement)) {
+    if (this.ts.isFunctionDeclaration(statement)) {
       return statement;
     }
 
-    if (ts.isVariableStatement(statement)) {
+    if (this.ts.isVariableStatement(statement)) {
       let initializer =
         statement.declarationList &&
         statement.declarationList.declarations[0].initializer;
 
       // Look at forwardRef function argument
-      if (initializer && ts.isCallExpression(initializer)) {
+      if (initializer && this.ts.isCallExpression(initializer)) {
         const symbol = this.checker.getSymbolAtLocation(initializer.expression);
-        if (!symbol || symbol.getName() !== 'forwardRef') return;
+        if (!symbol || symbol.name !== 'forwardRef') return;
         initializer = initializer.arguments[0];
       }
 
       if (
         initializer &&
-        (ts.isArrowFunction(initializer) ||
-          ts.isFunctionExpression(initializer))
+        (this.ts.isArrowFunction(initializer) ||
+          this.ts.isFunctionExpression(initializer))
       ) {
         return initializer;
       }
@@ -941,21 +1105,25 @@ export class Parser {
   }
 
   public extractDefaultPropsFromComponent(
-    symbol: ts.Symbol,
+    symbol: TsSymbol,
     source: ts.SourceFile
   ) {
     let possibleStatements = [
       ...source.statements
         // ensure that name property is available
         .filter(stmt => !!(stmt as ts.ClassDeclaration).name)
-        .filter(
-          stmt =>
+        .filter(stmt =>
+          sameSymbol(
             this.checker.getSymbolAtLocation(
               (stmt as ts.ClassDeclaration).name!
-            ) === symbol
+            ),
+            symbol
+          )
         ),
       ...source.statements.filter(
-        stmt => ts.isExpressionStatement(stmt) || ts.isVariableStatement(stmt)
+        stmt =>
+          this.ts.isExpressionStatement(stmt) ||
+          this.ts.isVariableStatement(stmt)
       )
     ];
 
@@ -963,7 +1131,8 @@ export class Parser {
       if (statementIsClassDeclaration(statement) && statement.members.length) {
         const possibleDefaultProps = statement.members.filter(
           member =>
-            member.name && getPropertyName(member.name) === 'defaultProps'
+            member.name &&
+            getPropertyName(this.ts, member.name) === 'defaultProps'
         );
 
         if (!possibleDefaultProps.length) {
@@ -977,15 +1146,15 @@ export class Parser {
         }
         let properties = (initializer as ts.ObjectLiteralExpression).properties;
 
-        while (ts.isIdentifier(initializer as ts.Identifier)) {
+        while (this.ts.isIdentifier(initializer as ts.Identifier)) {
           const defaultPropsReference = this.checker.getSymbolAtLocation(
             initializer as ts.Node
           );
           if (defaultPropsReference) {
-            const declarations = defaultPropsReference.getDeclarations();
+            const declarations = resolveDeclarations(defaultPropsReference);
 
-            if (declarations) {
-              if (ts.isImportSpecifier(declarations[0])) {
+            if (declarations.length) {
+              if (this.ts.isImportSpecifier(declarations[0])) {
                 var symbol = this.checker.getSymbolAtLocation(
                   declarations[0].name
                 );
@@ -993,13 +1162,11 @@ export class Parser {
                   continue;
                 }
                 var aliasedSymbol = this.checker.getAliasedSymbol(symbol);
-                if (
-                  aliasedSymbol &&
-                  aliasedSymbol.declarations &&
-                  aliasedSymbol.declarations.length
-                ) {
-                  initializer = (aliasedSymbol
-                    .declarations[0] as ts.VariableDeclaration).initializer;
+                const aliasedDeclarations =
+                  aliasedSymbol && resolveDeclarations(aliasedSymbol);
+                if (aliasedDeclarations && aliasedDeclarations.length) {
+                  initializer = (aliasedDeclarations[0] as ts.VariableDeclaration)
+                    .initializer;
                 } else {
                   continue;
                 }
@@ -1030,18 +1197,16 @@ export class Parser {
         (statement as ts.ExpressionStatement).getChildren().forEach(child => {
           let { right } = child as ts.BinaryExpression;
 
-          if (right && ts.isIdentifier(right)) {
-            const value = ((source as any).locals as ts.SymbolTable).get(
-              right.escapedText
-            );
+          if (right && this.ts.isIdentifier(right)) {
+            const value = this.checker.getSymbolAtLocation(right);
+            const valueDeclaration = value && resolveValueDeclaration(value);
 
             if (
-              value &&
-              value.valueDeclaration &&
-              ts.isVariableDeclaration(value.valueDeclaration) &&
-              value.valueDeclaration.initializer
+              valueDeclaration &&
+              this.ts.isVariableDeclaration(valueDeclaration) &&
+              valueDeclaration.initializer
             ) {
-              right = value.valueDeclaration.initializer;
+              right = valueDeclaration.initializer;
             }
           }
 
@@ -1071,7 +1236,7 @@ export class Parser {
       ) {
         const { name } = functionStatement.parameters[0];
 
-        if (ts.isObjectBindingPattern(name)) {
+        if (this.ts.isObjectBindingPattern(name)) {
           return {
             ...res,
             ...this.getPropMap(name.elements)
@@ -1086,7 +1251,7 @@ export class Parser {
   public getLiteralValueFromImportSpecifier(
     property: ts.ImportSpecifier
   ): string | boolean | number | null | undefined {
-    if (ts.isImportSpecifier(property)) {
+    if (this.ts.isImportSpecifier(property)) {
       const symbol = this.checker.getSymbolAtLocation(property.name);
 
       if (!symbol) {
@@ -1094,13 +1259,11 @@ export class Parser {
       }
 
       const aliasedSymbol = this.checker.getAliasedSymbol(symbol);
-      if (
-        aliasedSymbol &&
-        aliasedSymbol.declarations &&
-        aliasedSymbol.declarations.length
-      ) {
+      const aliasedDeclarations =
+        aliasedSymbol && resolveDeclarations(aliasedSymbol);
+      if (aliasedDeclarations && aliasedDeclarations.length) {
         return this.getLiteralValueFromPropertyAssignment(
-          aliasedSymbol.declarations[0] as ts.BindingElement
+          aliasedDeclarations[0] as ts.BindingElement
         );
       }
 
@@ -1117,10 +1280,13 @@ export class Parser {
 
     // Shorthand properties, so inflect their actual value
     if (!initializer) {
-      if (ts.isShorthandPropertyAssignment(property)) {
+      if (this.ts.isShorthandPropertyAssignment(property)) {
         const symbol = this.checker.getShorthandAssignmentValueSymbol(property);
         const decl =
-          symbol && (symbol.valueDeclaration as ts.VariableDeclaration);
+          symbol &&
+          (resolveValueDeclaration(symbol) as
+            | ts.VariableDeclaration
+            | undefined);
 
         if (decl && decl.initializer) {
           initializer = decl.initializer!;
@@ -1134,23 +1300,23 @@ export class Parser {
 
     // Literal values
     switch (initializer.kind) {
-      case ts.SyntaxKind.FalseKeyword:
+      case this.ts.SyntaxKind.FalseKeyword:
         return this.savePropValueAsString ? 'false' : false;
-      case ts.SyntaxKind.TrueKeyword:
+      case this.ts.SyntaxKind.TrueKeyword:
         return this.savePropValueAsString ? 'true' : true;
-      case ts.SyntaxKind.StringLiteral:
+      case this.ts.SyntaxKind.StringLiteral:
         return (initializer as ts.StringLiteral).text.trim();
-      case ts.SyntaxKind.PrefixUnaryExpression:
+      case this.ts.SyntaxKind.PrefixUnaryExpression:
         return this.savePropValueAsString
           ? initializer.getFullText().trim()
           : Number((initializer as ts.PrefixUnaryExpression).getFullText());
-      case ts.SyntaxKind.NumericLiteral:
+      case this.ts.SyntaxKind.NumericLiteral:
         return this.savePropValueAsString
           ? `${(initializer as ts.NumericLiteral).text}`
           : Number((initializer as ts.NumericLiteral).text);
-      case ts.SyntaxKind.NullKeyword:
+      case this.ts.SyntaxKind.NullKeyword:
         return this.savePropValueAsString ? 'null' : null;
-      case ts.SyntaxKind.Identifier:
+      case this.ts.SyntaxKind.Identifier:
         if ((initializer as ts.Identifier).text === 'undefined') {
           return 'undefined';
         }
@@ -1159,36 +1325,38 @@ export class Parser {
           initializer as ts.Identifier
         );
 
-        if (symbol && symbol.declarations && symbol.declarations.length) {
-          if (ts.isImportSpecifier(symbol.declarations[0])) {
+        const declarations = symbol ? resolveDeclarations(symbol) : [];
+        if (declarations.length) {
+          if (this.ts.isImportSpecifier(declarations[0])) {
             return this.getLiteralValueFromImportSpecifier(
-              symbol.declarations[0] as ts.ImportSpecifier
+              declarations[0] as ts.ImportSpecifier
             );
           }
 
           return this.getLiteralValueFromPropertyAssignment(
-            symbol.declarations[0] as ts.BindingElement
+            declarations[0] as ts.BindingElement
           );
         }
 
         return null;
-      case ts.SyntaxKind.PropertyAccessExpression: {
+      case this.ts.SyntaxKind.PropertyAccessExpression: {
         const symbol = this.checker.getSymbolAtLocation(
           initializer as ts.PropertyAccessExpression
         );
 
-        if (symbol && symbol.declarations && symbol.declarations.length) {
-          const declaration = symbol.declarations[0];
+        const declarations = symbol ? resolveDeclarations(symbol) : [];
+        if (declarations.length) {
+          const declaration = declarations[0];
 
           if (
-            ts.isBindingElement(declaration) ||
-            ts.isPropertyAssignment(declaration)
+            this.ts.isBindingElement(declaration) ||
+            this.ts.isPropertyAssignment(declaration)
           ) {
             return this.getLiteralValueFromPropertyAssignment(declaration);
           }
         }
       }
-      case ts.SyntaxKind.ObjectLiteralExpression:
+      case this.ts.SyntaxKind.ObjectLiteralExpression:
       default:
         try {
           return initializer.getText();
@@ -1203,11 +1371,12 @@ export class Parser {
   ): StringIndexedObject<string | boolean | number | null> {
     return properties.reduce((acc, property) => {
       const propertyName = getPropertyName(
-        ts.isBindingElement(property)
+        this.ts,
+        this.ts.isBindingElement(property)
           ? property.propertyName || property.name
           : property.name
       );
-      if (ts.isSpreadAssignment(property) || !propertyName) {
+      if (this.ts.isSpreadAssignment(property) || !propertyName) {
         return acc;
       }
 
@@ -1241,7 +1410,7 @@ function statementIsStatelessWithDefaultProps(
     const { left } = child as ts.BinaryExpression;
     if (left) {
       const { name } = left as ts.PropertyAccessExpression;
-      if (name && name.escapedText === 'defaultProps') {
+      if (name && name.text === 'defaultProps') {
         return true;
       }
     }
@@ -1250,29 +1419,31 @@ function statementIsStatelessWithDefaultProps(
 }
 
 function getPropertyName(
+  t: TsApi,
   name: ts.PropertyName | ts.BindingPattern
 ): string | null {
   switch (name.kind) {
-    case ts.SyntaxKind.NumericLiteral:
-    case ts.SyntaxKind.StringLiteral:
-    case ts.SyntaxKind.Identifier:
-      return name.text;
-    case ts.SyntaxKind.ComputedPropertyName:
+    case t.SyntaxKind.NumericLiteral:
+    case t.SyntaxKind.StringLiteral:
+    case t.SyntaxKind.Identifier:
+      return (name as ts.Identifier).text;
+    case t.SyntaxKind.ComputedPropertyName:
       return name.getText();
     default:
       return null;
   }
 }
 
-function formatTag(tag: ts.JSDocTagInfo) {
+function formatTag(tag: TsJsDocTag) {
   let result = '@' + tag.name;
   if (tag.text) {
-    result += ' ' + ts.displayPartsToString(tag.text);
+    result += ' ' + tag.text;
   }
   return result;
 }
 
 function getTextValueOfClassMember(
+  t: TsApi,
   classDeclaration: ts.ClassDeclaration,
   memberName: string
 ): string {
@@ -1280,9 +1451,9 @@ function getTextValueOfClassMember(
   const [textValue] =
     classDeclarationMembers &&
     classDeclarationMembers
-      .filter(member => ts.isPropertyDeclaration(member))
+      .filter(member => t.isPropertyDeclaration(member))
       .filter(member => {
-        const name = ts.getNameOfDeclaration(member) as ts.Identifier;
+        const name = t.getNameOfDeclaration(member) as ts.Identifier;
         return name && name.text === memberName;
       })
       .map(member => {
@@ -1295,29 +1466,88 @@ function getTextValueOfClassMember(
   return textValue || '';
 }
 
+/**
+ * Counts the top-level, non-exported functions of `source` that have property assignments
+ * (`Component.displayName = '...'`).
+ */
+function countLocalsWithExports(t: TsApi, source: ts.SourceFile): number {
+  const assignedNames = new Set<string>();
+  for (const statement of source.statements) {
+    if (!t.isExpressionStatement(statement)) {
+      continue;
+    }
+    const expression = statement.expression as ts.BinaryExpression;
+    const left = expression.left as ts.PropertyAccessExpression | undefined;
+    if (
+      left &&
+      t.isPropertyAccessExpression(left) &&
+      t.isIdentifier(left.expression)
+    ) {
+      assignedNames.add(left.expression.text);
+    }
+  }
+  const isFunctionLike = (node: ts.Node | undefined) =>
+    !!node && (t.isArrowFunction(node) || t.isFunctionExpression(node));
+
+  let count = 0;
+  for (const statement of source.statements) {
+    if (
+      t.getCombinedModifierFlags((statement as unknown) as ts.Declaration) &
+      t.ModifierFlags.Export
+    ) {
+      continue;
+    }
+    if (t.isFunctionDeclaration(statement) && statement.name) {
+      count += assignedNames.has(statement.name.text) ? 1 : 0;
+    } else if (t.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (
+          t.isIdentifier(declaration.name) &&
+          isFunctionLike(declaration.initializer) &&
+          assignedNames.has(declaration.name.text)
+        ) {
+          count++;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * For a `Component.displayName = '...'` statement, the name of the component
+ * the assignment belongs to.
+ */
+function getAssignmentOwnerName(
+  t: TsApi,
+  statement: ts.ExpressionStatement
+): string | undefined {
+  const expression = statement.expression as ts.BinaryExpression;
+  const left = expression && (expression.left as ts.PropertyAccessExpression);
+  const owner = left && (left.expression as ts.Identifier);
+  return owner && t.isIdentifier(owner) ? owner.text : undefined;
+}
+
 function getTextValueOfFunctionProperty(
-  exp: ts.Symbol,
+  host: ParserHost,
+  exp: TsSymbol,
   source: ts.SourceFile,
   propertyName: string
 ) {
-  const identifierStatements: [ts.__String, string][] = source.statements
-    .filter(statement => ts.isExpressionStatement(statement))
+  const t = host.ts;
+  const identifierStatements: [string, string][] = source.statements
+    .filter(statement => t.isExpressionStatement(statement))
     .filter(statement => {
       const expr = (statement as ts.ExpressionStatement)
         .expression as ts.BinaryExpression;
 
-      const locals = Array.from(
-        (source as any).locals as [string, ts.Symbol][]
-      );
-      const hasOneLocalExport =
-        locals.filter(local => !!local[1].exports).length === 1;
+      const hasOneLocalExport = countLocalsWithExports(t, source) === 1;
 
       if (hasOneLocalExport) {
         return (
           expr.left &&
           (expr.left as ts.PropertyAccessExpression).name &&
-          (expr.left as ts.PropertyAccessExpression).name.escapedText ===
-            propertyName
+          (expr.left as ts.PropertyAccessExpression).name.text === propertyName
         );
       }
 
@@ -1332,19 +1562,20 @@ function getTextValueOfFunctionProperty(
        *  - A file has multiple functions, each with a different
        *    `.displayName`, but the first is applied to all of them.
        */
-      const flowNodeNameEscapedText = (statement as any)?.flowNode?.node?.name
-        ?.escapedText as false | ts.__String | undefined;
+      const assignmentOwnerName = getAssignmentOwnerName(
+        t,
+        statement as ts.ExpressionStatement
+      );
 
       return (
         expr.left &&
         (expr.left as ts.PropertyAccessExpression).name &&
-        (expr.left as ts.PropertyAccessExpression).name.escapedText ===
-          propertyName &&
-        flowNodeNameEscapedText === exp.escapedName
+        (expr.left as ts.PropertyAccessExpression).name.text === propertyName &&
+        assignmentOwnerName === exp.escapedName
       );
     })
     .filter(statement => {
-      return ts.isStringLiteral(
+      return t.isStringLiteral(
         ((statement as ts.ExpressionStatement)
           .expression as ts.BinaryExpression).right
       );
@@ -1353,7 +1584,7 @@ function getTextValueOfFunctionProperty(
       const expressionStatement = (statement as ts.ExpressionStatement)
         .expression as ts.BinaryExpression;
       const name = ((expressionStatement.left as ts.PropertyAccessExpression)
-        .expression as ts.Identifier).escapedText;
+        .expression as ts.Identifier).text;
       const value = (expressionStatement.right as ts.Identifier).text;
       return [name, value];
     });
@@ -1372,22 +1603,26 @@ function getTextValueOfFunctionProperty(
 }
 
 function computeComponentName(
-  exp: ts.Symbol,
+  host: ParserHost,
+  exp: TsSymbol,
   source: ts.SourceFile,
   customComponentTypes: ParserOptions['customComponentTypes'] = []
 ) {
-  const exportName = exp.getName();
+  const t = host.ts;
+  const exportName = exp.name;
 
   const statelessDisplayName = getTextValueOfFunctionProperty(
+    host,
     exp,
     source,
     'displayName'
   );
 
+  const valueDeclaration = resolveValueDeclaration(exp);
   const statefulDisplayName =
-    exp.valueDeclaration &&
-    ts.isClassDeclaration(exp.valueDeclaration) &&
-    getTextValueOfClassMember(exp.valueDeclaration, 'displayName');
+    valueDeclaration &&
+    t.isClassDeclaration(valueDeclaration) &&
+    getTextValueOfClassMember(t, valueDeclaration, 'displayName');
 
   if (statelessDisplayName || statefulDisplayName) {
     return statelessDisplayName || statefulDisplayName || '';
@@ -1433,14 +1668,18 @@ export function getDefaultExportForFile(source: ts.SourceFile) {
   return identifier.length ? identifier : 'DefaultName';
 }
 
-function isTypeLiteral(node: ts.Node): node is ts.TypeLiteralNode {
-  return node.kind === ts.SyntaxKind.TypeLiteral;
+function isTypeLiteral(t: TsApi, node: ts.Node): node is ts.TypeLiteralNode {
+  return node.kind === t.SyntaxKind.TypeLiteral;
 }
 
-function getDeclarations(prop: ts.Symbol): ParentType[] | undefined {
-  const declarations = prop.getDeclarations();
+function getDeclarations(
+  host: ParserHost,
+  prop: TsSymbol
+): ParentType[] | undefined {
+  const t = host.ts;
+  const declarations = resolveDeclarations(prop);
 
-  if (declarations === undefined || declarations.length === 0) {
+  if (declarations.length === 0) {
     return undefined;
   }
 
@@ -1449,18 +1688,22 @@ function getDeclarations(prop: ts.Symbol): ParentType[] | undefined {
   for (let declaration of declarations) {
     const { parent } = declaration;
 
-    if (!isTypeLiteral(parent) && !isInterfaceOrTypeAliasDeclaration(parent)) {
+    if (
+      !isTypeLiteral(t, parent) &&
+      !isInterfaceOrTypeAliasDeclaration(t, parent)
+    ) {
       continue;
     }
 
-    const parentName =
-      'name' in parent
-        ? (parent as InterfaceOrTypeAliasDeclaration).name.text
-        : 'TypeLiteral';
+    const parentName = isInterfaceOrTypeAliasDeclaration(t, parent)
+      ? parent.name.text
+      : 'TypeLiteral';
 
-    const { fileName } = (parent as
-      | InterfaceOrTypeAliasDeclaration
-      | ts.TypeLiteralNode).getSourceFile();
+    const fileName = host.getFileName(
+      (parent as
+        | InterfaceOrTypeAliasDeclaration
+        | ts.TypeLiteralNode).getSourceFile()
+    );
 
     parents.push({
       fileName: trimFileName(fileName),
@@ -1471,22 +1714,26 @@ function getDeclarations(prop: ts.Symbol): ParentType[] | undefined {
   return parents;
 }
 
-function getParentType(prop: ts.Symbol): ParentType | undefined {
-  const declarations = prop.getDeclarations();
+function getParentType(
+  host: ParserHost,
+  prop: TsSymbol
+): ParentType | undefined {
+  const t = host.ts;
+  const declarations = resolveDeclarations(prop);
 
-  if (declarations == null || declarations.length === 0) {
+  if (declarations.length === 0) {
     return undefined;
   }
 
   // Props can be declared only in one place
   const { parent } = declarations[0];
 
-  if (!isInterfaceOrTypeAliasDeclaration(parent)) {
+  if (!isInterfaceOrTypeAliasDeclaration(t, parent)) {
     return undefined;
   }
 
   const parentName = parent.name.text;
-  const { fileName } = parent.getSourceFile();
+  const fileName = host.getFileName(parent.getSourceFile());
 
   return {
     fileName: trimFileName(fileName),
@@ -1495,11 +1742,12 @@ function getParentType(prop: ts.Symbol): ParentType | undefined {
 }
 
 function isInterfaceOrTypeAliasDeclaration(
+  t: TsApi,
   node: ts.Node
 ): node is ts.InterfaceDeclaration | ts.TypeAliasDeclaration {
   return (
-    node.kind === ts.SyntaxKind.InterfaceDeclaration ||
-    node.kind === ts.SyntaxKind.TypeAliasDeclaration
+    node.kind === t.SyntaxKind.InterfaceDeclaration ||
+    node.kind === t.SyntaxKind.TypeAliasDeclaration
   );
 }
 
@@ -1513,16 +1761,49 @@ function parseWithProgramProvider(
     ? filePathOrPaths
     : [filePathOrPaths];
 
-  const program = programProvider
-    ? programProvider()
-    : ts.createProgram(filePaths, compilerOptions);
+  if (getImplementation(parserOpts) === 'native') {
+    if (programProvider) {
+      throw new Error(
+        'react-docgen-typescript: `parseWithProgramProvider` expects a classic `ts.Program` ' +
+          'and is not supported with the `typescript: "native"` parser option.'
+      );
+    }
 
-  const parser = new Parser(program, parserOpts);
+    const session = new NativeSession();
+    try {
+      const host = session.createProgram(
+        filePaths,
+        toNativeCompilerOptions(withDefaultTypes(compilerOptions))
+      );
+      return parseProgram(host, filePaths, parserOpts);
+    } finally {
+      session.dispose();
+    }
+  }
 
-  const checker = program.getTypeChecker();
+  let program: ts.Program;
+  if (programProvider) {
+    program = programProvider();
+  } else {
+    const ts = getClassicTypeScript();
+    program = ts.createProgram(filePaths, withDefaultTypes(compilerOptions));
+  }
+
+  return parseProgram(getClassicHost(program), filePaths, parserOpts);
+}
+
+function parseProgram(
+  host: ParserHost,
+  filePaths: string[],
+  parserOpts: ParserOptions
+): ComponentDoc[] {
+  const parser = new Parser(host, parserOpts);
+  const t = host.ts;
+
+  const checker = host.checker;
 
   return filePaths
-    .map(filePath => program.getSourceFile(filePath))
+    .map(filePath => host.getSourceFile(filePath))
     .filter(
       (sourceFile): sourceFile is ts.SourceFile =>
         typeof sourceFile !== 'undefined'
@@ -1536,7 +1817,7 @@ function parseWithProgramProvider(
 
       const exports = checker.getExportsOfModule(moduleSymbol);
       const componentDocs: ComponentDoc[] = [];
-      const exportsAndMembers: ts.Symbol[] = [];
+      const exportsAndMembers: TsSymbol[] = [];
 
       // Examine each export to determine if it's on object which may contain components
       exports.forEach(exp => {
@@ -1547,8 +1828,8 @@ function parseWithProgramProvider(
           return;
         }
         const typeSymbol = parser.getTypeSymbol(exp);
-        if (typeSymbol?.members) {
-          typeSymbol.members.forEach(member => {
+        if (typeSymbol) {
+          typeSymbol.getMembers().forEach(member => {
             exportsAndMembers.push(member);
           });
         }
@@ -1574,11 +1855,11 @@ function parseWithProgramProvider(
 
         // Then document any static sub-components
         componentExports.exports.forEach(symbol => {
-          if (symbol.flags & ts.SymbolFlags.Prototype) {
+          if (symbol.flags & t.SymbolFlags.Prototype) {
             return;
           }
 
-          if (symbol.flags & ts.SymbolFlags.Method) {
+          if (symbol.flags & t.SymbolFlags.Method) {
             const signature = parser.getCallSignature(symbol);
             const returnType = checker.typeToString(signature.getReturnType());
 

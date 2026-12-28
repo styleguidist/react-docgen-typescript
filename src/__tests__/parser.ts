@@ -2,13 +2,14 @@ import { assert } from 'chai';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as ts from 'typescript';
+import * as parser from '../parser';
+import { getDefaultExportForFile, PropFilter } from '../parser';
 import {
-  getDefaultExportForFile,
+  isNative,
   parse,
-  PropFilter,
   withCustomConfig,
   withDefaultConfig
-} from '../parser';
+} from './implementation';
 import { check, checkComponent, fixturePath } from './testUtils';
 
 describe('parser', () => {
@@ -382,7 +383,7 @@ describe('parser', () => {
           defaultValue: 'hello',
           description: 'sample with default value',
           required: true,
-          type: '"hello" | "goodbye"'
+          type: '"goodbye" | "hello"'
         },
         sampleFalse: {
           defaultValue: false,
@@ -598,7 +599,7 @@ describe('parser', () => {
         foo: {
           description: 'The foo prop should not repeat the description',
           required: false,
-          type: '"red" | "blue"'
+          type: '"blue" | "red"'
         },
         gap: {
           description:
@@ -622,14 +623,14 @@ describe('parser', () => {
         align: {
           description: 'The flex "align" property',
           required: false,
-          type: '"stretch" | "center" | "flex-start" | "flex-end"'
+          type: '"center" | "flex-end" | "flex-start" | "stretch"'
         },
         justify: {
           description:
             "Use flex 'center' | 'flex-start' | 'flex-end' | 'stretch' with\na gap between each child.\nUse flex 'space-between' | 'space-around' | 'space-evenly' and\nflex will space the children.",
           required: false,
           type:
-            '"stretch" | "center" | "flex-start" | "flex-end" | "space-between" | "space-around" | "space-evenly"'
+            '"center" | "flex-end" | "flex-start" | "space-around" | "space-between" | "space-evenly" | "stretch"'
         },
         gap: {
           description:
@@ -652,14 +653,14 @@ describe('parser', () => {
         align: {
           description: 'The flex "align" property',
           required: false,
-          type: '"center" | "flex-start" | "flex-end" | "stretch"'
+          type: '"center" | "flex-end" | "flex-start" | "stretch"'
         },
         justify: {
           description:
             "Use flex 'center' | 'flex-start' | 'flex-end' | 'stretch' with\na gap between each child.\nUse flex 'space-between' | 'space-around' | 'space-evenly' and\nflex will space the children.",
           required: false,
           type:
-            '"center" | "flex-start" | "flex-end" | "stretch" | "space-between" | "space-around" | "space-evenly"'
+            '"center" | "flex-end" | "flex-start" | "space-around" | "space-between" | "space-evenly" | "stretch"'
         },
         gap: {
           description:
@@ -705,7 +706,7 @@ describe('parser', () => {
           defaultValue: 'hello',
           description: 'sample with default value',
           required: true,
-          type: '"hello" | "goodbye"'
+          type: '"goodbye" | "hello"'
         },
         sampleEnum: {
           defaultValue: 'enumSample.HELLO',
@@ -847,7 +848,7 @@ describe('parser', () => {
           defaultValue: 'hello'
         },
         prop2: {
-          type: '"goodbye" | "farewell"',
+          type: '"farewell" | "goodbye"',
           required: false,
           defaultValue: 'goodbye'
         },
@@ -879,7 +880,7 @@ describe('parser', () => {
           defaultValue: 'hello'
         },
         prop2: {
-          type: '"goodbye" | "farewell"',
+          type: '"farewell" | "goodbye"',
           required: false,
           defaultValue: 'goodbye'
         },
@@ -1553,7 +1554,9 @@ describe('parser', () => {
     });
 
     describe('Sorting unions', () => {
-      it('does not sort union members by default', () => {
+      // Literal members are always returned in the order TypeScript 7 prints them,
+      // whichever TypeScript implementation is used.
+      it('returns literal union members in TypeScript 7 order by default', () => {
         check(
           'SimpleUnions',
           {
@@ -1563,11 +1566,11 @@ describe('parser', () => {
                 type: 'enum',
                 value: [
                   { value: '"h1"' },
-                  { value: '"h6"' },
                   { value: '"h2"' },
+                  { value: '"h3"' },
                   { value: '"h4"' },
                   { value: '"h5"' },
-                  { value: '"h3"' }
+                  { value: '"h6"' }
                 ]
               }
             }
@@ -1662,7 +1665,7 @@ describe('parser', () => {
           {
             ExtractPropTags: {
               prop1: {
-                type: 'Pick<Todo, "title" | "completed">',
+                type: 'Pick<Todo, "completed" | "title">',
                 required: false,
                 tags: {
                   ignore: 'ignoreMe',
@@ -1834,10 +1837,10 @@ describe('parser', () => {
         return ts.createProgram([fixturePath('Column')], options);
       };
 
-      const result = withDefaultConfig().parseWithProgramProvider(
-        [fixturePath('Column')],
-        programProvider
-      );
+      // A program provider always supplies a classic `ts.Program`.
+      const result = parser
+        .withDefaultConfig({ typescript: 'classic' })
+        .parseWithProgramProvider([fixturePath('Column')], programProvider);
 
       checkComponent(
         result,
@@ -1856,7 +1859,7 @@ describe('parser', () => {
         fixturePath('StatelessDisplayNameStyledComponent'),
         {
           componentNameResolver: (exp, source) =>
-            exp.getName() === 'StyledComponentClass' &&
+            exp.name === 'StyledComponentClass' &&
             getDefaultExportForFile(source)
         }
       );
