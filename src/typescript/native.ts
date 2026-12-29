@@ -62,6 +62,59 @@ export function toNativeCompilerOptions(
 }
 
 /**
+ * The parts of a TypeScript 7 `Program` (from `typescript/sync`) that the parser uses.
+ * Structural, so that the public typings do not depend on the TypeScript 7 package.
+ */
+export interface NativeProgram {
+  getProject(): { readonly checker: unknown };
+  getSourceFile(fileName: string): unknown;
+  getCurrentDirectory(): string;
+}
+
+export function isNativeProgram(program: object): program is NativeProgram {
+  return typeof (program as NativeProgram).getProject === 'function';
+}
+
+function toAbsolute(cwd: string, fileName: string): string {
+  return path
+    .resolve(cwd, fileName)
+    .split(path.sep)
+    .join('/');
+}
+
+/**
+ * Wraps a native program for the parser. The program is not disposed of here: that is up
+ * to whoever created it.
+ *
+ * Like the classic API, the files that are parsed are reported with the names they were
+ * given as, other (imported) files with absolute paths.
+ */
+export function createNativeHost(
+  program: NativeProgram,
+  fileNames: readonly string[],
+  cwd: string = program.getCurrentDirectory(),
+  tsApi: TsApi = createNativeTsApi(loadNativeTypeScript())
+): ParserHost {
+  const givenNames = new Map<string, string>();
+  fileNames.forEach(fileName => {
+    givenNames.set(
+      toAbsolute(cwd, fileName),
+      fileName.split(path.sep).join('/')
+    );
+  });
+  return {
+    kind: 'native',
+    ts: tsApi,
+    checker: program.getProject().checker as TsChecker,
+    getSourceFile: fileName =>
+      program.getSourceFile(path.resolve(cwd, fileName)) as
+        | ts.SourceFile
+        | undefined,
+    getFileName: source => givenNames.get(source.fileName) || source.fileName
+  };
+}
+
+/**
  * A short-lived connection to a native tsc process.
  * Always `dispose()` it: the process stays alive until then.
  */
@@ -71,12 +124,6 @@ export class NativeSession {
   private readonly api: NativeObject;
   private readonly cwd: string;
   private disposed = false;
-  /**
-   * Maps the absolute paths of root files to the names they were given as. Like the classic
-   * API, root files are reported as given, other (imported) files with absolute paths.
-   */
-  private readonly rootFileNames = new Map<string, string>();
-
   constructor(cwd: string = process.cwd()) {
     this.cwd = path.resolve(cwd);
     this.native = loadNativeTypeScript();
@@ -88,25 +135,9 @@ export class NativeSession {
     fileNames: readonly string[],
     options: NativeCompilerOptions
   ): ParserHost {
-    const rootFiles = fileNames.map(fileName => {
-      const absolute = path
-        .resolve(this.cwd, fileName)
-        .split(path.sep)
-        .join('/');
-      this.rootFileNames.set(absolute, fileName.split(path.sep).join('/'));
-      return absolute;
-    });
+    const rootFiles = fileNames.map(fileName => toAbsolute(this.cwd, fileName));
     const program = this.api.createProgram(rootFiles, options);
-    const checker: TsChecker = program.getProject().checker;
-    return {
-      kind: 'native',
-      ts: this.tsApi,
-      checker,
-      getSourceFile: (fileName: string): ts.SourceFile | undefined =>
-        program.getSourceFile(path.resolve(this.cwd, fileName)),
-      getFileName: (source: ts.SourceFile) =>
-        this.rootFileNames.get(source.fileName) || source.fileName
-    };
+    return createNativeHost(program, fileNames, this.cwd, this.tsApi);
   }
 
   /** Reads a tsconfig file into native compiler options. */

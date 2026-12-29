@@ -3,7 +3,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as parser from '../parser';
 import { ComponentDoc } from '../parser';
-import { setPackageCandidates, loadTypeScript } from '../typescript/load';
+import {
+  loadNativeTypeScript,
+  loadTypeScript,
+  setPackageCandidates
+} from '../typescript/load';
 import { Implementation, isNative, withImplementation } from './implementation';
 import { fixturePath } from './testUtils';
 
@@ -97,18 +101,56 @@ function parseWith(
     );
   });
 
-  it('does not accept a program provider with TypeScript 7', () => {
-    assert.throws(
-      () =>
-        withImplementation('native', () =>
-          parser
-            .withDefaultConfig()
-            .parseWithProgramProvider(fixturePath('Column'), () => {
-              throw new Error('should not be called');
-            })
-        ),
-      /not supported with TypeScript 7/
+  it('accepts a TypeScript 6 program when `parse` would use TypeScript 7', () => {
+    const ts = require('typescript');
+    const file = fixturePath('Column');
+    const [doc] = withImplementation('native', () =>
+      parser
+        .withDefaultConfig()
+        .parseWithProgramProvider(file, () =>
+          ts.createProgram([file], parser.defaultOptions)
+        )
     );
+    assert.equal(doc.displayName, 'Column');
+  });
+
+  ['createProgram', 'createSnapshot'].forEach(source => {
+    it(`accepts a TypeScript 7 program from ${source} and leaves it open`, () => {
+      withImplementation('native', () => {
+        const { sync } = loadNativeTypeScript();
+        const file = fixturePath('Column');
+        const relative = path.relative(process.cwd(), file);
+        const api = new sync.API({ cwd: process.cwd() });
+        try {
+          const options = { jsx: 2, strict: false };
+          let program: parser.NativeProgram;
+          if (source === 'createProgram') {
+            program = api.createProgram([file], options);
+          } else {
+            const snapshot = api.createSnapshot({
+              createPrograms: [{ rootFiles: [file], compilerOptions: options }]
+            });
+            program = snapshot.getProjects()[0].program;
+          }
+          const run = () =>
+            parser
+              .withDefaultConfig()
+              .parseWithProgramProvider(relative, () => program);
+
+          const [first] = run();
+          const [second] = run();
+          const [expected] = parseWith('native', relative);
+          assert.equal(first.filePath, relative);
+          assert.deepEqual(
+            canonicalize(withoutTypeScriptLibProps([first])),
+            canonicalize([expected])
+          );
+          assert.deepEqual(second, first);
+        } finally {
+          api.close();
+        }
+      });
+    });
   });
 
   it('does not load the `typescript` package when TypeScript 7 is loaded from the alias', () => {

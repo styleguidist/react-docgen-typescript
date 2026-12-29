@@ -214,8 +214,23 @@ const parser = docgen.withCustomConfig("./tsconfig.json", {}, { strict: true, no
 ```
 
 Enum-valued options such as `jsx` must use the enums of the TypeScript version in use.
-`parseWithProgramProvider` takes a `ts.Program` from TypeScript 6, so it is not supported when
-TypeScript 7 is the one that is used.
+### Providing your own program
+
+`parseWithProgramProvider` accepts a `ts.Program` (TypeScript 6) or a `Program` from
+`typescript/sync` (TypeScript 7). The program you pass decides which implementation is used.
+
+```javascript
+const { API } = require("@typescript/native/sync"); // or "typescript/sync"
+
+const api = new API({ cwd: process.cwd() });
+const program = api.createProgram(files, compilerOptions);
+const docs = docgen.withDefaultConfig().parseWithProgramProvider(files, () => program);
+api.close();
+```
+
+The parser never closes a program you provide. A TypeScript 7 program must come from the same
+package the parser loads (`@typescript/native` first, then `typescript`), and reflects the files
+as they were when it was created.
 
 ## Example
 

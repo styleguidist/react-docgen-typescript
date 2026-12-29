@@ -15,7 +15,13 @@ import {
 } from './typescript/api';
 import { getClassicHost, getClassicTypeScript } from './typescript/classic';
 import { loadTypeScript } from './typescript/load';
-import { NativeSession, toNativeCompilerOptions } from './typescript/native';
+import {
+  createNativeHost,
+  isNativeProgram,
+  NativeProgram,
+  NativeSession,
+  toNativeCompilerOptions
+} from './typescript/native';
 import { sortByUnionOrder } from './typescript/normalizeTypeString';
 import {
   getAllPossibleProperties,
@@ -23,7 +29,13 @@ import {
   SyntheticAwareChecker
 } from './typescript/syntheticProperties';
 
-export { TsSymbol, TsType, TsSignature };
+export { NativeProgram, TsSymbol, TsType, TsSignature };
+
+/**
+ * Returns a program that the caller created: a `ts.Program` (TypeScript 6) or the
+ * `Program` of `typescript/sync` (TypeScript 7).
+ */
+export type ProgramProvider = () => ts.Program | NativeProgram;
 
 type InterfaceOrTypeAliasDeclaration =
   | ts.TypeAliasDeclaration
@@ -125,7 +137,7 @@ export interface FileParser {
   parse(filePathOrPaths: string | string[]): ComponentDoc[];
   parseWithProgramProvider(
     filePathOrPaths: string | string[],
-    programProvider?: () => ts.Program
+    programProvider?: ProgramProvider
   ): ComponentDoc[];
 }
 
@@ -1745,20 +1757,22 @@ function parseWithProgramProvider(
   filePathOrPaths: string | string[],
   compilerOptions: ts.CompilerOptions,
   parserOpts: ParserOptions,
-  programProvider?: () => ts.Program
+  programProvider?: ProgramProvider
 ): ComponentDoc[] {
   const filePaths = Array.isArray(filePathOrPaths)
     ? filePathOrPaths
     : [filePathOrPaths];
 
-  if (isNativeTypeScript()) {
-    if (programProvider) {
-      throw new Error(
-        'react-docgen-typescript: `parseWithProgramProvider` expects a `ts.Program` from ' +
-          'TypeScript 6 and is not supported with TypeScript 7.'
-      );
-    }
+  // A provided program decides the implementation, whichever one `parse` would use.
+  if (programProvider) {
+    const provided = programProvider();
+    const providedHost = isNativeProgram(provided)
+      ? createNativeHost(provided, filePaths)
+      : getClassicHost(provided);
+    return parseProgram(providedHost, filePaths, parserOpts);
+  }
 
+  if (isNativeTypeScript()) {
     const session = new NativeSession();
     try {
       const host = session.createProgram(
@@ -1771,14 +1785,11 @@ function parseWithProgramProvider(
     }
   }
 
-  let program: ts.Program;
-  if (programProvider) {
-    program = programProvider();
-  } else {
-    const ts = getClassicTypeScript();
-    program = ts.createProgram(filePaths, withDefaultTypes(compilerOptions));
-  }
-
+  const ts = getClassicTypeScript();
+  const program = ts.createProgram(
+    filePaths,
+    withDefaultTypes(compilerOptions)
+  );
   return parseProgram(getClassicHost(program), filePaths, parserOpts);
 }
 
