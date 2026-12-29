@@ -205,6 +205,15 @@ The parser uses whichever TypeScript it finds, in this order:
 2. otherwise `typescript`, which can be version 6.x or 7.1.2+.
 
 TypeScript 7 is the native (Go) implementation. It requires Node.js 20.19+ / 22.12+.
+`withCustomConfig(tsconfigPath, parserOptions, compilerOptions?)` reads the tsconfig file with
+either version. The optional third argument overrides options from the file, so callers need no
+separate code path per TypeScript version:
+
+```javascript
+const parser = docgen.withCustomConfig("./tsconfig.json", {}, { strict: true, noErrorTruncation: true });
+```
+
+Enum-valued options such as `jsx` must use the enums of the TypeScript version in use.
 `parseWithProgramProvider` takes a `ts.Program` from TypeScript 6, so it is not supported when
 TypeScript 7 is the one that is used.
 

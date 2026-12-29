@@ -158,6 +158,28 @@ function parseWith(
     assert.equal(doc.displayName, 'Column');
   });
 
+  (['classic', 'native'] as Implementation[]).forEach(implementation => {
+    it(`applies compiler options over the tsconfig file (${implementation})`, () => {
+      const tsconfigPath = path.join(dataDirectory, 'tsconfig.json');
+      const file = fixturePath('Column');
+      const parserOpts = {};
+      const props = (compilerOptions?: { [key: string]: boolean }) =>
+        withImplementation(implementation, () =>
+          parser
+            .withCustomConfig(tsconfigPath, parserOpts, compilerOptions)
+            .parse(file)
+        );
+      assert.equal(props({ strict: true })[0].displayName, 'Column');
+      // `strictNullChecks` changes how optional props print their types
+      const loose = props({ strict: false, strictNullChecks: false });
+      const strict = props({ strict: true, strictNullChecks: true });
+      assert.notDeepEqual(
+        Object.keys(loose[0].props).map(k => loose[0].props[k].type.name),
+        Object.keys(strict[0].props).map(k => strict[0].props[k].type.name)
+      );
+    });
+  });
+
   describe('produces the same documentation with TypeScript 6 and 7', () => {
     const parserOptionSets: parser.ParserOptions[] = [
       {},

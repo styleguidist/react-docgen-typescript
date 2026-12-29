@@ -180,14 +180,25 @@ export function withDefaultConfig(
 
 /**
  * Constructs a parser for a specified tsconfig file.
+ * Works the same with TypeScript 6 and 7.
+ *
+ * @param tsconfigPath path of the tsconfig file to read
+ * @param parserOpts options used to parse the files
+ * @param compilerOptions compiler options that override those of the tsconfig file,
+ * e.g. `{ strict: true, noErrorTruncation: true }`. Enum-valued options (such as `jsx`)
+ * must use the enums of the TypeScript version that is loaded.
  */
 export function withCustomConfig(
   tsconfigPath: string,
-  parserOpts: ParserOptions
+  parserOpts: ParserOptions,
+  compilerOptions: ts.CompilerOptions = {}
 ): FileParser {
   if (isNativeTypeScript()) {
     return withCompilerOptions(
-      readNativeConfig(tsconfigPath) as ts.CompilerOptions,
+      {
+        ...(readNativeConfig(tsconfigPath) as ts.CompilerOptions),
+        ...compilerOptions
+      },
       parserOpts
     );
   }
@@ -219,7 +230,7 @@ export function withCustomConfig(
     else throw new Error(JSON.stringify(errors[0]));
   }
 
-  return withCompilerOptions(options, parserOpts);
+  return withCompilerOptions({ ...options, ...compilerOptions }, parserOpts);
 }
 
 function formatNativeDiagnostic(diagnostic: any): string {
