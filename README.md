@@ -127,10 +127,12 @@ Note: `children` without a doc comment will not be documented.
 ### `componentNameResolver`
 
 ```typescript
-(exp: ts.Symbol, source: ts.SourceFile) => string | undefined | null | false;
+(exp: TsSymbol, source: ts.SourceFile) => string | undefined | null | false;
 ```
 
 If a string is returned, then the component will use that name. Else it will fallback to the default logic of parser.
+
+`exp` follows the TypeScript 7 symbol model (`exp.name`, `exp.escapedName`, `exp.flags`, `exp.declarations`, ...), see [Symbols](#symbols).
 
 ### `shouldExtractLiteralValuesFromEnum`: boolean
 
@@ -183,10 +185,52 @@ Will return:
 
 ```typescript
 componentNameResolver: (exp, source) =>
-  exp.getName() === "StyledComponentClass" && getDefaultExportForFile(source);
+  exp.name === "StyledComponentClass" && getDefaultExportForFile(source);
 ```
 
 > The parser exports `getDefaultExportForFile` helper through its public API.
+
+## TypeScript versions
+
+The parser uses whichever TypeScript it finds, in this order:
+
+1. `@typescript/native`, if installed. This is an npm alias for TypeScript 7.1.2 or newer, the same
+   approach the typescript-eslint project uses, so it can be installed next to your current
+   `typescript`:
+
+   ```bash
+   npm install --save-dev @typescript/native@npm:typescript@^7.1.2
+   ```
+
+2. otherwise `typescript`, which can be version 6.x or 7.1.2+.
+
+TypeScript 7 is the native (Go) implementation. It requires Node.js 20.19+ / 22.12+.
+`withCustomConfig(tsconfigPath, parserOptions, compilerOptions?)` reads the tsconfig file with
+either version. The optional third argument overrides options from the file, so callers need no
+separate code path per TypeScript version:
+
+```javascript
+const parser = docgen.withCustomConfig("./tsconfig.json", {}, { strict: true, noErrorTruncation: true });
+```
+
+Enum-valued options such as `jsx` must use the enums of the TypeScript version in use.
+### Providing your own program
+
+`parseWithProgramProvider` accepts a `ts.Program` (TypeScript 6) or a `Program` from
+`typescript/sync` (TypeScript 7). The program you pass decides which implementation is used.
+
+```javascript
+const { API } = require("@typescript/native/sync"); // or "typescript/sync"
+
+const api = new API({ cwd: process.cwd() });
+const program = api.createProgram(files, compilerOptions);
+const docs = docgen.withDefaultConfig().parseWithProgramProvider(files, () => program);
+api.close();
+```
+
+The parser never closes a program you provide. A TypeScript 7 program must come from the same
+package the parser loads (`@typescript/native` first, then `typescript`), and reflects the files
+as they were when it was created.
 
 ## Example
 

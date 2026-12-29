@@ -2,12 +2,17 @@ import {
   ComponentDoc,
   FileParser,
   getDefaultExportForFile,
+  NativeProgram,
   parse,
   Parser,
   ParserOptions,
+  ProgramProvider,
   PropItem,
   PropItemType,
   Props,
+  TsSignature,
+  TsSymbol,
+  TsType,
   withCompilerOptions,
   withCustomConfig,
   withDefaultConfig
@@ -21,9 +26,14 @@ export {
   withCustomConfig,
   ComponentDoc,
   FileParser,
+  NativeProgram,
+  ProgramProvider,
   Parser,
   ParserOptions,
   Props,
   PropItem,
-  PropItemType
+  PropItemType,
+  TsSignature,
+  TsSymbol,
+  TsType
 };

@@ -1,6 +1,6 @@
 {
   "name": "react-docgen-typescript",
-  "version": "2.4.0",
+  "version": "3.0.0",
   "description": "",
   "homepage": "https://github.com/styleguidist/react-docgen-typescript/",
   "bugs": "https://github.com/styleguidist/react-docgen-typescript/issues",
@@ -8,11 +8,13 @@
   "types": "lib/index.d.ts",
   "scripts": {
     "precommit": "lint-staged",
-    "tsc": "tsc",
-    "tsc:watch": "tsc -w",
-    "prepublishOnly": "tsc -d",
-    "test": "tsc && mocha --timeout 10000 ./lib/**/__tests__/**.js",
-    "test:debug": "tsc && mocha --inspect ./lib/**/__tests__/**.js",
+    "tsc": "node ./node_modules/typescript/bin/tsc",
+    "tsc:watch": "node ./node_modules/typescript/bin/tsc -w",
+    "prepublishOnly": "node ./node_modules/typescript/bin/tsc -d",
+    "test": "npm run tsc && mocha --timeout 10000 ./lib/**/__tests__/**.js",
+    "test:native": "npm run tsc && REACT_DOCGEN_TS=native mocha --timeout 10000 ./lib/**/__tests__/**.js",
+    "test:all": "npm run test && REACT_DOCGEN_TS=native mocha --timeout 10000 ./lib/**/__tests__/**.js",
+    "test:debug": "npm run tsc && mocha --inspect ./lib/**/__tests__/**.js",
     "print": "npm run tsc && node ./lib/print.js",
     "print:sample1": "npm run tsc && node ./lib/print.js ./src/__tests__/data/ColumnHigherOrderComponent.tsx simple",
     "lint": "eslint -c lint.json 'src/**/*.{ts,tsx}'",
@@ -23,7 +25,12 @@
   },
   "license": "MIT",
   "peerDependencies": {
-    "typescript": ">= 4.3.x"
+    "typescript": "^6.0.3 || >=7.1.2"
+  },
+  "peerDependenciesMeta": {
+    "@typescript/native": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/chai": "^4.1.0",
@@ -33,6 +40,7 @@
     "@types/prop-types": "^15.5.4",
     "@types/react": "^16.9.34",
     "@types/source-map-support": "^0.4.1",
+    "@typescript/native": "npm:typescript@^7.1.2",
     "chai": "^4.1.2",
     "eslint": "^7.32.0",
     "husky": "^0.14.3",
@@ -44,7 +52,7 @@
     "prop-types": "^15.6.2",
     "react": "^16.4.2",
     "source-map-support": "^0.5.6",
-    "typescript": "^4.3.2"
+    "typescript": "^6.0.3"
   },
   "files": [
     "lib",
